@@ -111,7 +111,7 @@ fn run() -> anyhow::Result<()> {
             max_variable_mods: 1,
             max_fragments: None,
             generate_decoys: false,
-            precursor_mz_window: None,
+            precursor_mz_range: None,
             progress: None,
         },
         before_writing: None,

@@ -234,7 +234,7 @@ struct LibraryArgs {
     )]
     min_precursor_mz: Option<f64>,
     /// Keep only precursors whose monoisotopic m/z is at most this (inclusive). Requires
-    /// `--min-precursor-mz`.
+    /// `--min-precursor-mz`. FASTA input only.
     #[arg(
         long,
         value_name = "MZ",
@@ -242,14 +242,6 @@ struct LibraryArgs {
         conflicts_with = "peptides"
     )]
     max_precursor_mz: Option<f64>,
-    /// Lower the m/z minimum by this mass divided by each precursor's charge, to keep
-    /// precursors whose isotope envelope reaches into the range from below.
-    #[arg(long, value_name = "DA", requires = "min_precursor_mz")]
-    precursor_mz_padding_lower_da: Option<f64>,
-    /// Raise the m/z maximum by this mass divided by each precursor's charge, to keep
-    /// precursors whose heavier isotopes reach into the range from above.
-    #[arg(long, value_name = "DA", requires = "max_precursor_mz")]
-    precursor_mz_padding_upper_da: Option<f64>,
     /// Fixed modification rule. Repeat to add rules; defaults to `C[UNIMOD:4]`.
     #[arg(long, value_name = "TARGETS[MOD]", action = clap::ArgAction::Append, conflicts_with = "peptides")]
     fixed_mod: Vec<String>,
@@ -555,13 +547,8 @@ fn run_library(args: LibraryArgs) -> Result<()> {
         } else {
             &args.variable_mod
         };
-        let precursor_mz_window = match (args.min_precursor_mz, args.max_precursor_mz) {
-            (Some(mz_min), Some(mz_max)) => {
-                Some(library::PrecursorMzWindow::new(mz_min, mz_max)?.padded(
-                    args.precursor_mz_padding_lower_da.unwrap_or(0.0),
-                    args.precursor_mz_padding_upper_da.unwrap_or(0.0),
-                )?)
-            }
+        let precursor_mz_range = match (args.min_precursor_mz, args.max_precursor_mz) {
+            (Some(mz_min), Some(mz_max)) => Some(library::PrecursorMzRange::new(mz_min, mz_max)?),
             (None, None) => None,
             (Some(_), None) | (None, Some(_)) => {
                 unreachable!("clap requires both precursor m/z bounds together")
@@ -582,7 +569,7 @@ fn run_library(args: LibraryArgs) -> Result<()> {
             max_length: args.max_length,
             min_charge: args.min_charge,
             max_charge: args.max_charge,
-            precursor_mz_window,
+            precursor_mz_range,
             fixed_mods,
             variable_mods,
             max_variable_mods: args.max_variable_mods,
@@ -612,10 +599,10 @@ fn run_library(args: LibraryArgs) -> Result<()> {
         stats.digest.as_secs_f64(),
         stats.load.as_secs_f64(),
     );
-    if stats.precursors_outside_mz_window > 0 {
+    if stats.precursors_outside_mz_range > 0 {
         eprintln!(
-            "{} precursors outside the precursor m/z window were not predicted",
-            stats.precursors_outside_mz_window
+            "{} precursors outside the precursor m/z range were not predicted",
+            stats.precursors_outside_mz_range
         );
     }
     Ok(())
@@ -708,10 +695,9 @@ mod tests {
         }
     }
 
-    /// A window is both bounds or neither, and a padding needs the bound it widens: half a
-    /// window would have to invent the other end.
+    /// A range is both bounds or neither: half a range would have to invent the other end.
     #[test]
-    fn a_precursor_mz_window_needs_both_bounds() {
+    fn a_precursor_mz_range_needs_both_bounds() {
         let library = |extra: &[&'static str]| {
             let mut argv = vec![
                 "msspeculator-cli",
@@ -724,26 +710,15 @@ mod tests {
             argv.extend_from_slice(extra);
             Cli::try_parse_from(argv)
         };
-        let parsed = library(&[
-            "--min-precursor-mz",
-            "400",
-            "--max-precursor-mz",
-            "1000",
-            "--precursor-mz-padding-lower-da",
-            "14.01565",
-        ])
-        .unwrap();
+        let parsed = library(&["--min-precursor-mz", "400", "--max-precursor-mz", "1000"]).unwrap();
         let Command::Library(args) = parsed.command else {
             panic!("expected library command");
         };
         assert_eq!(args.min_precursor_mz, Some(400.0));
         assert_eq!(args.max_precursor_mz, Some(1000.0));
-        assert_eq!(args.precursor_mz_padding_lower_da, Some(14.01565));
-        assert_eq!(args.precursor_mz_padding_upper_da, None);
 
         assert!(library(&["--min-precursor-mz", "400"]).is_err());
         assert!(library(&["--max-precursor-mz", "1000"]).is_err());
-        assert!(library(&["--precursor-mz-padding-upper-da", "2"]).is_err());
     }
 
     #[test]

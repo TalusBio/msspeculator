@@ -39,11 +39,11 @@ pub struct StreamOptions<'a> {
     pub max_length: usize,
     pub min_charge: i64,
     pub max_charge: i64,
-    /// Emit only the precursors this window keeps, or every precursor when `None`.
+    /// Emit only the precursors this range keeps, or every precursor when `None`.
     ///
-    /// Applied before prediction: a precursor outside the window is never predicted, and a
+    /// Applied before prediction: a precursor outside the range is never predicted, and a
     /// modified form with no charge inside it is never queued, target or decoy.
-    pub precursor_mz_window: Option<PrecursorMzWindow>,
+    pub precursor_mz_range: Option<PrecursorMzRange>,
     pub fixed_mods: &'a [String],
     pub variable_mods: &'a [String],
     pub max_variable_mods: usize,
@@ -89,102 +89,46 @@ impl StreamOptions<'_> {
     }
 }
 
-/// Which precursors a library keeps, by monoisotopic precursor m/z.
+/// Which precursors a library keeps: those whose monoisotopic m/z lies in `mz_min..=mz_max`.
 ///
-/// A precursor at charge `z` with monoisotopic m/z `mz` is kept when
-/// `mz_min - padding_lower_da / z <= mz <= mz_max + padding_upper_da / z`. Both ends are
-/// inclusive.
-///
-/// The paddings are masses rather than m/z because what a search engine asks for is usually an
-/// isotope envelope overlapping the acquisition's fragmented range, and an envelope's width in
-/// m/z shrinks with charge: a precursor whose monoisotopic peak sits just below `mz_min` still
-/// matters if its heavier isotopes land inside. Zero paddings make it a plain m/z range.
-///
-/// Fields are private and checked once, in the constructors, so a window that exists is a window
+/// Fields are private and checked once, in the constructor, so a range that exists is a range
 /// that makes sense: [`StreamOptions::validate`] has nothing left to refuse about it.
 ///
 /// ```
-/// use msspeculator_inference::library::PrecursorMzWindow;
+/// use msspeculator_inference::library::PrecursorMzRange;
 ///
-/// let window = PrecursorMzWindow::new(400.0, 1000.0).unwrap();
-/// assert!(window.contains(400.0, 2));
-/// assert!(!window.contains(399.9, 2));
-/// // An envelope reaching 14 Da below the monoisotopic mass keeps 395.5 at charge 2 ...
-/// let padded = window.padded(14.0, 0.0).unwrap();
-/// assert!(padded.contains(395.5, 2));
-/// // ... but not at charge 3, where 14 Da is only 4.67 m/z.
-/// assert!(!padded.contains(395.0, 3));
-/// assert!(PrecursorMzWindow::new(1000.0, 400.0).is_err());
+/// let range = PrecursorMzRange::new(400.0, 1000.0).unwrap();
+/// assert!(range.contains(400.0));
+/// assert!(range.contains(1000.0));
+/// assert!(!range.contains(399.9));
+/// assert!(PrecursorMzRange::new(1000.0, 400.0).is_err());
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
-pub struct PrecursorMzWindow {
+pub struct PrecursorMzRange {
     mz_min: f64,
     mz_max: f64,
-    padding_lower_da: f64,
-    padding_upper_da: f64,
 }
 
-impl PrecursorMzWindow {
-    /// An unpadded window: keep precursors whose monoisotopic m/z is in `mz_min..=mz_max`.
-    ///
+impl PrecursorMzRange {
     /// # Errors
     ///
     /// When either bound is non-finite or not positive, or `mz_max < mz_min`.
     pub fn new(mz_min: f64, mz_max: f64) -> Result<Self> {
         if !mz_min.is_finite() || mz_min <= 0.0 {
-            bail!("precursor m/z window minimum must be finite and positive, got {mz_min}");
+            bail!("precursor m/z range minimum must be finite and positive, got {mz_min}");
         }
         if !mz_max.is_finite() || mz_max <= 0.0 {
-            bail!("precursor m/z window maximum must be finite and positive, got {mz_max}");
+            bail!("precursor m/z range maximum must be finite and positive, got {mz_max}");
         }
         if mz_max < mz_min {
-            bail!("precursor m/z window is reversed: {mz_min}..={mz_max}");
+            bail!("precursor m/z range is reversed: {mz_min}..={mz_max}");
         }
-        Ok(Self {
-            mz_min,
-            mz_max,
-            padding_lower_da: 0.0,
-            padding_upper_da: 0.0,
-        })
+        Ok(Self { mz_min, mz_max })
     }
 
-    /// The same window, widened at each end by a mass divided by the precursor's charge.
-    ///
-    /// # Errors
-    ///
-    /// When either padding is non-finite or negative.
-    pub fn padded(self, padding_lower_da: f64, padding_upper_da: f64) -> Result<Self> {
-        for (end, padding) in [("lower", padding_lower_da), ("upper", padding_upper_da)] {
-            if !padding.is_finite() || padding < 0.0 {
-                bail!(
-                    "precursor m/z window {end} padding must be finite and >= 0 Da, got {padding}"
-                );
-            }
-        }
-        Ok(Self {
-            padding_lower_da,
-            padding_upper_da,
-            ..self
-        })
-    }
-
-    /// Whether a precursor at `charge` with monoisotopic m/z `precursor_mz` is kept.
-    ///
-    /// # Panics
-    ///
-    /// When `charge` is not positive; [`StreamOptions::validate`] refuses such a charge range.
-    pub fn contains(&self, precursor_mz: f64, charge: i64) -> bool {
-        assert!(charge >= 1, "charge={charge}");
-        let Self {
-            mz_min,
-            mz_max,
-            padding_lower_da,
-            padding_upper_da,
-        } = *self;
-        let charge = charge as f64;
-        let lower = mz_min - padding_lower_da / charge;
-        let upper = mz_max + padding_upper_da / charge;
-        lower <= precursor_mz && precursor_mz <= upper
+    /// Whether a precursor with monoisotopic m/z `precursor_mz` is kept. Both ends inclusive.
+    pub fn contains(&self, precursor_mz: f64) -> bool {
+        self.mz_min <= precursor_mz && precursor_mz <= self.mz_max
     }
 
     pub fn mz_min(&self) -> f64 {
@@ -193,14 +137,6 @@ impl PrecursorMzWindow {
 
     pub fn mz_max(&self) -> f64 {
         self.mz_max
-    }
-
-    pub fn padding_lower_da(&self) -> f64 {
-        self.padding_lower_da
-    }
-
-    pub fn padding_upper_da(&self) -> f64 {
-        self.padding_upper_da
     }
 }
 
@@ -362,9 +298,9 @@ pub struct LibraryStats {
     pub fragments: usize,
     /// Number of decoy precursor spectra written.
     pub decoys: usize,
-    /// Precursors never predicted because the precursor m/z window excludes them, decoys
-    /// included: what `precursors` would have grown by without the window. Zero without one.
-    pub precursors_outside_mz_window: usize,
+    /// Precursors never predicted because the precursor m/z range excludes them, decoys
+    /// included: what `precursors` would have grown by without the range. Zero without one.
+    pub precursors_outside_mz_range: usize,
     /// Wall time spent reading and digesting the FASTA.
     ///
     /// Split from the rest because the two halves scale on different things: digestion grows
@@ -429,16 +365,16 @@ pub(crate) fn pseudo_reverse_peptide(peptide: &Peptide) -> Peptide {
     )
 }
 
-/// The charges at which this peptidoform is a precursor the window keeps, in request order.
+/// The charges at which this peptidoform is a precursor the range keeps, in request order.
 ///
 /// Tested on the m/z the model will report for it, computed the same way from the same residue
-/// masses, so a kept precursor's row is inside the window to the last bit.
+/// masses, so a kept precursor's row is inside the range to the last bit.
 fn precursor_charges(
     peptide: &Peptide,
     charges: &[i64],
-    window: Option<PrecursorMzWindow>,
+    range: Option<PrecursorMzRange>,
 ) -> Result<Vec<i64>> {
-    let Some(window) = window else {
+    let Some(range) = range else {
         return Ok(charges.to_vec());
     };
     let residue_masses = peptide.residue_masses()?;
@@ -446,10 +382,10 @@ fn precursor_charges(
         .iter()
         .copied()
         .filter(|&charge| {
-            window.contains(
-                msspeculator_core::chem::precursor_mz(&residue_masses, charge),
+            range.contains(msspeculator_core::chem::precursor_mz(
+                &residue_masses,
                 charge,
-            )
+            ))
         })
         .collect();
     assert!(kept.len() <= charges.len());
@@ -548,7 +484,7 @@ struct PendingPeptide {
     source: PeptideRef,
     peptide: Peptide,
     /// The charges this peptidoform is predicted at: the requested range, less any the precursor
-    /// m/z window excludes. Never empty; a form with no charge left is never queued.
+    /// m/z range excludes. Never empty; a form with no charge left is never queued.
     charges: Vec<i64>,
     decoy: bool,
     /// First group ID of this peptidoform's charge block; see `PredictedPeptide::decoy_group`.
@@ -763,7 +699,7 @@ fn write_predicted_batch(
     stats: &mut LibraryStats,
     batch: &[PredictedPeptide],
     max_fragments: Option<usize>,
-    precursor_mz_window: Option<PrecursorMzWindow>,
+    precursor_mz_range: Option<PrecursorMzRange>,
 ) -> Result<()> {
     for item in batch {
         // Predictions come back one per requested charge, in the order they were requested, so
@@ -771,13 +707,13 @@ fn write_predicted_batch(
         for (charge_index, prediction) in item.predictions.iter().enumerate() {
             let row = spectrum_row(item, prediction, charge_index, max_fragments)?;
             // The producer's filter, checked again on what the model reports. Targets only: the
-            // window is decided on the target's m/z, and a decoy's sums its residues in another
+            // range is decided on the target's m/z, and a decoy's sums its residues in another
             // order, so it can differ from its target's in the last bit.
-            if let Some(window) = precursor_mz_window {
+            if let Some(range) = precursor_mz_range {
                 if !row.decoy {
                     assert!(
-                        window.contains(row.precursor_mz, row.charge),
-                        "precursor {} charge {} at m/z {} escaped {window:?}",
+                        range.contains(row.precursor_mz),
+                        "precursor {} charge {} at m/z {} escaped {range:?}",
                         row.proforma,
                         row.charge,
                         row.precursor_mz
@@ -979,7 +915,7 @@ fn run_library(
     // Copied out of `opts` before the threads start: the writer closure is `move`, so borrowing
     // `opts` there would outlive it.
     let max_fragments = opts.max_fragments;
-    let precursor_mz_window = opts.precursor_mz_window;
+    let precursor_mz_range = opts.precursor_mz_range;
     // Resolved before the first spectrum because an mzSpecLib header carries it, and a header is
     // the first thing on the stream. The sidecar reuses the same value, so the copy bundled in
     // the library and the copy beside it are the same copy.
@@ -998,7 +934,7 @@ fn run_library(
                 &mut stats,
                 &result?,
                 max_fragments,
-                precursor_mz_window,
+                precursor_mz_range,
             )?;
         }
         sink.finish()?;
@@ -1032,7 +968,7 @@ fn run_library(
     drop(work_rx);
 
     let mut next_decoy_group = 1usize;
-    let mut precursors_outside_mz_window = 0usize;
+    let mut precursors_outside_mz_range = 0usize;
     let mut pending: BTreeMap<usize, Vec<PendingPeptide>> = BTreeMap::new();
     let mut peptides_done = 0u64;
     // Set when the workers have gone, which only happens once the writer has failed. The producer
@@ -1059,10 +995,10 @@ fn run_library(
             // Decided on the target alone and shared with its decoy, which has the same residues
             // and modifications and so the same mass: one charge list keeps the pair's group IDs
             // aligned by construction rather than by a second, equal computation.
-            let form_charges = precursor_charges(&peptide, &charges, opts.precursor_mz_window)?;
+            let form_charges = precursor_charges(&peptide, &charges, opts.precursor_mz_range)?;
             let outside = charges.len() - form_charges.len();
-            precursors_outside_mz_window += outside * (1 + usize::from(emit_decoy));
-            // A form with no precursor in the window costs nothing: no encode, no head pass.
+            precursors_outside_mz_range += outside * (1 + usize::from(emit_decoy));
+            // A form with no precursor in the range costs nothing: no encode, no head pass.
             if form_charges.is_empty() {
                 continue;
             }
@@ -1076,7 +1012,7 @@ fn run_library(
                 base
             });
             let decoy = emit_decoy.then(|| pseudo_reverse_peptide(&peptide));
-            if let (Some(decoy), Some(_)) = (&decoy, opts.precursor_mz_window) {
+            if let (Some(decoy), Some(_)) = (&decoy, opts.precursor_mz_range) {
                 assert_same_mass(&peptide, decoy)?;
             }
             consumers_gone |= !queue_pending(
@@ -1139,8 +1075,8 @@ fn run_library(
     let mut stats = writer_handle
         .join()
         .map_err(|_| anyhow::anyhow!("library writer panicked"))??;
-    assert_eq!(stats.precursors_outside_mz_window, 0);
-    stats.precursors_outside_mz_window = precursors_outside_mz_window;
+    assert_eq!(stats.precursors_outside_mz_range, 0);
+    stats.precursors_outside_mz_range = precursors_outside_mz_range;
     stats.digest = digest_elapsed;
     stats.load = load_elapsed;
     stats.predict = predict_started.elapsed();
@@ -1226,7 +1162,7 @@ mod tests {
             max_length: 9,
             min_charge: 2,
             max_charge: 2,
-            precursor_mz_window: None,
+            precursor_mz_range: None,
             fixed_mods: &[],
             variable_mods: &[],
             max_variable_mods: 0,
@@ -1518,9 +1454,9 @@ mod tests {
         }
     }
 
-    /// The fixture the window tests share: one peptide, PEPTIDEMR, oxidized or not, at charges 2
+    /// The fixture the range tests share: one peptide, PEPTIDEMR, oxidized or not, at charges 2
     /// and 3, with decoys. Monoisotopic m/z is about 544 and 552 at charge 2, 363 and 369 at 3.
-    fn windowed_options<'a>(fasta: &'a Path, variable: &'a [String]) -> StreamOptions<'a> {
+    fn ranged_options<'a>(fasta: &'a Path, variable: &'a [String]) -> StreamOptions<'a> {
         let mut opts = stream_options(fasta);
         opts.generate_decoys = true;
         opts.max_charge = 3;
@@ -1529,17 +1465,17 @@ mod tests {
         opts
     }
 
-    /// An unset window is today's library. A window wide enough to keep everything walks the
+    /// An unset range is today's library. A range wide enough to keep everything walks the
     /// filtered path through the producer and has to land on the same bytes, decoy groups
     /// included, or the filter is changing something besides which precursors exist.
     #[test]
-    fn a_window_that_keeps_everything_writes_the_unwindowed_library() {
+    fn a_range_that_keeps_everything_writes_the_unfiltered_library() {
         let fasta = tiny_fasta();
         let variable = vec!["M[UNIMOD:35]".to_string()];
-        let write = |window: Option<PrecursorMzWindow>, name: &str| {
+        let write = |range: Option<PrecursorMzRange>, name: &str| {
             let out = Scratch::new(name);
-            let mut opts = windowed_options(fasta.path(), &variable);
-            opts.precursor_mz_window = window;
+            let mut opts = ranged_options(fasta.path(), &variable);
+            opts.precursor_mz_range = range;
             let stats = write_library(&LibraryOptions {
                 stream: opts,
                 out: out.path(),
@@ -1550,30 +1486,30 @@ mod tests {
             (std::fs::read(out.path()).unwrap(), stats)
         };
         let (unset, unset_stats) = write(None, "unset.tsv");
-        let everything = PrecursorMzWindow::new(1.0, 1.0e6).unwrap();
+        let everything = PrecursorMzRange::new(1.0, 1.0e6).unwrap();
         let (wide, wide_stats) = write(Some(everything), "wide.tsv");
         assert_eq!(unset_stats.precursors, 8);
-        assert_eq!(unset_stats.precursors_outside_mz_window, 0);
-        assert_eq!(wide_stats.precursors_outside_mz_window, 0);
-        assert!(unset == wide, "an all-inclusive window changed the library");
+        assert_eq!(unset_stats.precursors_outside_mz_range, 0);
+        assert_eq!(wide_stats.precursors_outside_mz_range, 0);
+        assert!(unset == wide, "an all-inclusive range changed the library");
     }
 
     /// Charge 3 of either form falls below 400, so neither it nor its decoy is predicted; charge
     /// 2 of both forms stays, each still paired with its decoy under one group ID.
     #[test]
-    fn a_window_drops_out_of_range_precursors_and_their_decoys() {
+    fn a_range_drops_out_of_range_precursors_and_their_decoys() {
         let fasta = tiny_fasta();
         let variable = vec!["M[UNIMOD:35]".to_string()];
         let collected = Arc::new(Mutex::new(Collected::default()));
-        let mut opts = windowed_options(fasta.path(), &variable);
-        opts.precursor_mz_window = Some(PrecursorMzWindow::new(400.0, 1000.0).unwrap());
+        let mut opts = ranged_options(fasta.path(), &variable);
+        opts.precursor_mz_range = Some(PrecursorMzRange::new(400.0, 1000.0).unwrap());
 
         let stats = stream_library(&opts, CollectingSink(Arc::clone(&collected))).unwrap();
 
         let pairs = collected.lock().unwrap().pairs.clone();
         assert_eq!(stats.precursors, 4, "{pairs:?}");
         assert_eq!(stats.decoys, 2, "{pairs:?}");
-        assert_eq!(stats.precursors_outside_mz_window, 4);
+        assert_eq!(stats.precursors_outside_mz_range, 4);
         assert!(pairs.iter().all(|pair| pair.1 == 2), "{pairs:?}");
         let mut by_id: BTreeMap<usize, Vec<bool>> = BTreeMap::new();
         for (_, _, decoy, group_id) in pairs {
@@ -1586,53 +1522,19 @@ mod tests {
         }
     }
 
-    /// The padding is a mass over charge: 14 Da below 365 reaches 360.3 at charge 3, which keeps
-    /// the unmodified form's 363.2 that the bare window refuses.
-    #[test]
-    fn a_padded_window_keeps_an_envelope_reaching_into_range() {
-        let fasta = tiny_fasta();
-        let variable = vec!["M[UNIMOD:35]".to_string()];
-        let count = |window: PrecursorMzWindow| {
-            let mut opts = windowed_options(fasta.path(), &variable);
-            opts.generate_decoys = false;
-            opts.precursor_mz_window = Some(window);
-            let collected = Arc::new(Mutex::new(Collected::default()));
-            stream_library(&opts, CollectingSink(Arc::clone(&collected))).unwrap();
-            let rows = collected.lock().unwrap().rows.clone();
-            rows.iter()
-                .map(|(proforma, charge, _)| (proforma.clone(), *charge))
-                .collect::<Vec<_>>()
-        };
-        let bare = PrecursorMzWindow::new(365.0, 1000.0).unwrap();
-        let kept_bare = count(bare);
-        assert!(
-            !kept_bare.contains(&("PEPTIDEMR".to_string(), 3)),
-            "{kept_bare:?}"
-        );
-        let kept_padded = count(bare.padded(14.0, 0.0).unwrap());
-        assert!(
-            kept_padded.contains(&("PEPTIDEMR".to_string(), 3)),
-            "{kept_padded:?}"
-        );
-        assert_eq!(kept_padded.len(), kept_bare.len() + 1);
-    }
-
-    /// The window is a setting: it reaches the mzSpecLib header and the sidecar, and a check
+    /// The range is a setting: it reaches the mzSpecLib header and the sidecar, and a check
     /// against the same options finds the library it describes.
     #[test]
-    fn the_window_round_trips_through_the_provenance() {
+    fn the_range_round_trips_through_the_provenance() {
         let fasta = tiny_fasta();
         let variable = vec!["M[UNIMOD:35]".to_string()];
-        let window = PrecursorMzWindow::new(400.0, 1000.0)
-            .unwrap()
-            .padded(14.01565, 2.0067)
-            .unwrap();
-        let options = |window: Option<PrecursorMzWindow>| StreamOptions {
-            precursor_mz_window: window,
-            ..windowed_options(fasta.path(), &variable)
+        let range = PrecursorMzRange::new(400.0, 1000.0).unwrap();
+        let options = |range: Option<PrecursorMzRange>| StreamOptions {
+            precursor_mz_range: range,
+            ..ranged_options(fasta.path(), &variable)
         };
-        let out = Scratch::new("windowed.mzspeclib.txt");
-        let sidecar = Scratch::new("windowed.config.json");
+        let out = Scratch::new("ranged.mzspeclib.txt");
+        let sidecar = Scratch::new("ranged.config.json");
         write_library(&LibraryOptions {
             stream: options(None),
             out: out.path(),
@@ -1640,12 +1542,12 @@ mod tests {
             before_writing: None,
         })
         .unwrap();
-        // An unwindowed library has no key for the window at all.
-        let unwindowed = std::fs::read_to_string(out.path()).unwrap();
-        assert!(!unwindowed.contains("precursor_mz_window"));
+        // An unfiltered library has no key for the range at all.
+        let unfiltered = std::fs::read_to_string(out.path()).unwrap();
+        assert!(!unfiltered.contains("precursor_mz_range"));
 
         write_library(&LibraryOptions {
-            stream: options(Some(window)),
+            stream: options(Some(range)),
             out: out.path(),
             config_out: Some(sidecar.path()),
             before_writing: None,
@@ -1653,20 +1555,18 @@ mod tests {
         .unwrap();
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(sidecar.path()).unwrap()).unwrap();
-        let recorded = &json["digestion"]["precursor_mz_window"];
+        let recorded = &json["digestion"]["precursor_mz_range"];
         assert_eq!(recorded["mz_min"], 400.0);
         assert_eq!(recorded["mz_max"], 1000.0);
-        assert_eq!(recorded["padding_lower_da"], 14.01565);
-        assert_eq!(recorded["padding_upper_da"], 2.0067);
         let header = std::fs::read_to_string(out.path()).unwrap();
-        assert!(header.contains("digestion.precursor_mz_window.padding_lower_da"));
+        assert!(header.contains("digestion.precursor_mz_range.mz_min"));
 
         assert_eq!(
-            crate::check_library(out.path(), None, &options(Some(window))).unwrap(),
+            crate::check_library(out.path(), None, &options(Some(range))).unwrap(),
             crate::LibraryCheck::Same
         );
         match crate::check_library(out.path(), None, &options(None)).unwrap() {
-            crate::LibraryCheck::Different(differences) => assert_eq!(differences.len(), 4),
+            crate::LibraryCheck::Different(differences) => assert_eq!(differences.len(), 2),
             other @ (crate::LibraryCheck::Same | crate::LibraryCheck::Unknown) => {
                 panic!("{other:?}")
             }

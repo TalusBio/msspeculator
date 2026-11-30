@@ -18,7 +18,7 @@ pub mod provenance;
 pub use check::{check_against, check_library, Difference, LibraryCheck};
 pub use library::{
     stream_library, write_library, LibraryOptions, LibrarySink, LibraryStats, Peak,
-    PrecursorMzWindow, SpectrumRow, StreamOptions,
+    PrecursorMzRange, SpectrumRow, StreamOptions,
 };
 pub use msspeculator_core::{
     Artifact, BuiltinModel, ModelSource, MsContext, Prediction, PreparedContext,
