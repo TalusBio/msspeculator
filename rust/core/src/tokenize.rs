@@ -5,6 +5,8 @@
 //! rather than one scaled scalar, so a later routing layer can send a modification through a
 //! compositional or a mass-only encoder. Chemistry constants stay single-sourced in `chem.rs`.
 
+use std::borrow::Borrow;
+
 use ndarray::{Array1, Array2, Array3};
 
 use crate::composition::N_ELEMENTS;
@@ -63,14 +65,14 @@ fn site_column(site: &Site, seq_len: usize) -> usize {
 /// [`Peptide::validate_mod_specs`] for why there is no correct silent behavior. `mod_has_composition` is
 /// one boolean per column and both runtimes route the whole column on it, so the loser's
 /// channel would simply never reach the model.
-pub fn mod_arrays(peptides: &[Peptide], tok_len: usize) -> anyhow::Result<ModArrays> {
+pub fn mod_arrays<P: Borrow<Peptide>>(peptides: &[P], tok_len: usize) -> anyhow::Result<ModArrays> {
     let b = peptides.len();
     let mut mod_comp = Array3::<f32>::zeros((b, tok_len, N_ELEMENTS));
     let mut mod_mass = Array2::<f32>::zeros((b, tok_len));
     let mut mod_present = Array2::<bool>::from_elem((b, tok_len), false);
     let mut mod_has_composition = Array2::<bool>::from_elem((b, tok_len), false);
 
-    for (i, pep) in peptides.iter().enumerate() {
+    for (i, pep) in peptides.iter().map(Borrow::<Peptide>::borrow).enumerate() {
         let n = pep.sequence.len();
         pep.validate_mod_specs()?;
         for (site, spec) in &pep.mods {

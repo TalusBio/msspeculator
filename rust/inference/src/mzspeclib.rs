@@ -448,6 +448,7 @@ mod tests {
                     max_length: 30,
                     min_charge: 2,
                     max_charge: 4,
+                    precursor_mz_range: None,
                 }),
                 modifications: Some(Modifications {
                     fixed: Vec::new(),

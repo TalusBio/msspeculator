@@ -10,8 +10,7 @@ use anyhow::{bail, Context, Result};
 use msspeculator_core::peptide::{ModSpec, Peptide, Site};
 use msspeculator_core::proforma::{parse_modification_rule, ModificationRule, ModificationTarget};
 use msspeculator_core::{
-    predict_peptide_batch_charges_prepared, Artifact, ModelSource, MsContext, Prediction,
-    PreparedContext,
+    predict_precursors, Artifact, ModelSource, MsContext, Precursor, Prediction, PreparedContext,
 };
 
 use crate::progress::{Phase, ProgressFn, Reporter};
@@ -39,6 +38,11 @@ pub struct StreamOptions<'a> {
     pub max_length: usize,
     pub min_charge: i64,
     pub max_charge: i64,
+    /// Emit only the precursors this range keeps, or every precursor when `None`.
+    ///
+    /// Applied before prediction: a precursor outside the range is never predicted, and a
+    /// modified form with no charge inside it is never queued, target or decoy.
+    pub precursor_mz_range: Option<PrecursorMzRange>,
     pub fixed_mods: &'a [String],
     pub variable_mods: &'a [String],
     pub max_variable_mods: usize,
@@ -81,6 +85,57 @@ impl StreamOptions<'_> {
             );
         }
         Ok(())
+    }
+}
+
+/// Which precursors a library keeps: those whose monoisotopic m/z lies in `mz_min..=mz_max`.
+///
+/// Fields are private and checked once, in the constructor, so a range that exists is a range
+/// that makes sense: [`StreamOptions::validate`] has nothing left to refuse about it.
+///
+/// ```
+/// use msspeculator_inference::library::PrecursorMzRange;
+///
+/// let range = PrecursorMzRange::new(400.0, 1000.0).unwrap();
+/// assert!(range.contains(400.0));
+/// assert!(range.contains(1000.0));
+/// assert!(!range.contains(399.9));
+/// assert!(PrecursorMzRange::new(1000.0, 400.0).is_err());
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct PrecursorMzRange {
+    mz_min: f64,
+    mz_max: f64,
+}
+
+impl PrecursorMzRange {
+    /// # Errors
+    ///
+    /// When either bound is non-finite or not positive, or `mz_max < mz_min`.
+    pub fn new(mz_min: f64, mz_max: f64) -> Result<Self> {
+        if !mz_min.is_finite() || mz_min <= 0.0 {
+            bail!("precursor m/z range minimum must be finite and positive, got {mz_min}");
+        }
+        if !mz_max.is_finite() || mz_max <= 0.0 {
+            bail!("precursor m/z range maximum must be finite and positive, got {mz_max}");
+        }
+        if mz_max < mz_min {
+            bail!("precursor m/z range is reversed: {mz_min}..={mz_max}");
+        }
+        Ok(Self { mz_min, mz_max })
+    }
+
+    /// Whether a precursor with monoisotopic m/z `precursor_mz` is kept. Both ends inclusive.
+    pub fn contains(&self, precursor_mz: f64) -> bool {
+        self.mz_min <= precursor_mz && precursor_mz <= self.mz_max
+    }
+
+    pub fn mz_min(&self) -> f64 {
+        self.mz_min
+    }
+
+    pub fn mz_max(&self) -> f64 {
+        self.mz_max
     }
 }
 
@@ -242,6 +297,9 @@ pub struct LibraryStats {
     pub fragments: usize,
     /// Number of decoy precursor spectra written.
     pub decoys: usize,
+    /// Precursors never predicted because the precursor m/z range excludes them, decoys
+    /// included: what `precursors` would have grown by without the range. Zero without one.
+    pub precursors_outside_mz_range: usize,
     /// Wall time spent reading and digesting the FASTA.
     ///
     /// Split from the rest because the two halves scale on different things: digestion grows
@@ -304,6 +362,49 @@ pub(crate) fn pseudo_reverse_peptide(peptide: &Peptide) -> Peptide {
         Residues::pseudo_reversed(&peptide.sequence).to_string(),
         mods,
     )
+}
+
+/// The charges at which this peptidoform is a precursor the range keeps, in request order.
+///
+/// Tested on the m/z the model will report for it, computed the same way from the same residue
+/// masses, so a kept precursor's row is inside the range to the last bit.
+fn precursor_charges(
+    peptide: &Peptide,
+    charges: &[i64],
+    range: Option<PrecursorMzRange>,
+) -> Result<Vec<i64>> {
+    let Some(range) = range else {
+        return Ok(charges.to_vec());
+    };
+    let residue_masses = peptide.residue_masses()?;
+    let kept: Vec<i64> = charges
+        .iter()
+        .copied()
+        .filter(|&charge| {
+            range.contains(msspeculator_core::chem::precursor_mz(
+                &residue_masses,
+                charge,
+            ))
+        })
+        .collect();
+    assert!(kept.len() <= charges.len());
+    Ok(kept)
+}
+
+/// A decoy shares its target's charge list, which is only right while it shares its mass.
+///
+/// Pseudo-reversal permutes residues and carries each modification with its residue, so the sum
+/// is the same up to the order it is added in; the tolerance is for that rounding alone.
+fn assert_same_mass(target: &Peptide, decoy: &Peptide) -> Result<()> {
+    let target_mass: f64 = target.residue_masses()?.iter().sum();
+    let decoy_mass: f64 = decoy.residue_masses()?.iter().sum();
+    assert!(
+        (target_mass - decoy_mass).abs() <= 1e-9 * target_mass.abs(),
+        "decoy {} ({decoy_mass}) does not weigh what its target {} ({target_mass}) does",
+        decoy.modified_sequence(),
+        target.modified_sequence()
+    );
+    Ok(())
 }
 
 fn modified_forms(
@@ -381,6 +482,9 @@ fn ccs_to_bruker_mobility(ccs: f64, charge: i64, precursor_mz: f64) -> f64 {
 struct PendingPeptide {
     source: PeptideRef,
     peptide: Peptide,
+    /// The charges this peptidoform is predicted at: the requested range, less any the precursor
+    /// m/z range excludes. Never empty; a form with no charge left is never queued.
+    charges: Vec<i64>,
     decoy: bool,
     /// First group ID of this peptidoform's charge block; see `PredictedPeptide::decoy_group`.
     decoy_group_base: Option<usize>,
@@ -401,8 +505,9 @@ impl PredictedPeptide {
     /// The competition group for one of this peptidoform's charge states.
     ///
     /// A pair is two precursors: a search scores `PEPTIDEK/2` against its own decoy, never
-    /// against `PEPTIDEK/3`'s. Each peptidoform owns a block of consecutive IDs, one per
-    /// requested charge, and a target and its decoy read the same block at the same offset.
+    /// against `PEPTIDEK/3`'s. Each peptidoform owns a block of consecutive IDs, one per charge
+    /// it is predicted at, and a target and its decoy read the same block at the same offset:
+    /// they share one charge list, because a decoy has its target's mass.
     fn decoy_group(&self, charge_index: usize) -> Option<usize> {
         self.decoy_group_base.map(|base| base + charge_index)
     }
@@ -549,42 +654,38 @@ pub(crate) fn make_spectrum_row<'a>(
 fn predict_batch(
     artifact: &Artifact,
     context: &PreparedContext,
-    charges: &[i64],
     min_intensity: f64,
     batch: Vec<PendingPeptide>,
 ) -> Result<Vec<PredictedPeptide>> {
-    let (metadata, peptides): (Vec<_>, Vec<_>) = batch
+    // Each peptidoform's charges are listed together, so the predictor encodes it once.
+    let precursor_count = batch.iter().map(|item| item.charges.len()).sum();
+    let mut precursors: Vec<Precursor<'_>> = Vec::with_capacity(precursor_count);
+    for item in &batch {
+        for &charge in &item.charges {
+            precursors.push(Precursor {
+                peptide: &item.peptide,
+                charge,
+            });
+        }
+    }
+    let predictions = predict_precursors(artifact, &precursors, context, min_intensity)?;
+    assert_eq!(predictions.len(), precursor_count);
+    // Handed back in the order they were asked for, so each peptidoform takes the next
+    // `charges.len()` of them. The peptides were only borrowed for the call, so each one survives
+    // to be handed on: a sink spells its own peptidoform, and nothing has to be rendered twice.
+    let mut predictions = predictions.into_iter();
+    let predicted: Vec<PredictedPeptide> = batch
         .into_iter()
-        .map(|item| {
-            (
-                (item.source, item.decoy, item.decoy_group_base),
-                item.peptide,
-            )
+        .map(|item| PredictedPeptide {
+            predictions: predictions.by_ref().take(item.charges.len()).collect(),
+            source: item.source,
+            peptide: item.peptide,
+            decoy: item.decoy,
+            decoy_group_base: item.decoy_group_base,
         })
-        .unzip();
-    let predictions = predict_peptide_batch_charges_prepared(
-        artifact,
-        &peptides,
-        charges,
-        context,
-        min_intensity,
-    )?;
-    // The peptides are borrowed by the call above rather than consumed, so each one survives to
-    // be handed on: a sink spells its own peptidoform, and nothing has to be rendered twice.
-    Ok(metadata
-        .into_iter()
-        .zip(peptides)
-        .zip(predictions)
-        .map(
-            |(((source, decoy, decoy_group_base), peptide), predictions)| PredictedPeptide {
-                source,
-                peptide,
-                predictions,
-                decoy,
-                decoy_group_base,
-            },
-        )
-        .collect())
+        .collect();
+    assert!(predictions.next().is_none());
+    Ok(predicted)
 }
 
 fn write_predicted_batch(
@@ -592,12 +693,27 @@ fn write_predicted_batch(
     stats: &mut LibraryStats,
     batch: &[PredictedPeptide],
     max_fragments: Option<usize>,
+    precursor_mz_range: Option<PrecursorMzRange>,
 ) -> Result<()> {
     for item in batch {
         // Predictions come back one per requested charge, in the order they were requested, so
         // the position here is the offset into the peptidoform's pair block.
         for (charge_index, prediction) in item.predictions.iter().enumerate() {
             let row = spectrum_row(item, prediction, charge_index, max_fragments)?;
+            // The producer's filter, checked again on what the model reports. Targets only: the
+            // range is decided on the target's m/z, and a decoy's sums its residues in another
+            // order, so it can differ from its target's in the last bit.
+            if let Some(range) = precursor_mz_range {
+                if !row.decoy {
+                    assert!(
+                        range.contains(row.precursor_mz),
+                        "precursor {} charge {} at m/z {} escaped {range:?}",
+                        row.proforma,
+                        row.charge,
+                        row.precursor_mz
+                    );
+                }
+            }
             stats.precursors += 1;
             stats.decoys += usize::from(row.decoy);
             stats.fragments += row.peaks.len();
@@ -793,6 +909,7 @@ fn run_library(
     // Copied out of `opts` before the threads start: the writer closure is `move`, so borrowing
     // `opts` there would outlive it.
     let max_fragments = opts.max_fragments;
+    let precursor_mz_range = opts.precursor_mz_range;
     // Resolved before the first spectrum because an mzSpecLib header carries it, and a header is
     // the first thing on the stream. The sidecar reuses the same value, so the copy bundled in
     // the library and the copy beside it are the same copy.
@@ -806,7 +923,13 @@ fn run_library(
     let writer_handle = thread::spawn(move || -> Result<LibraryStats> {
         let mut stats = stats;
         for result in result_rx {
-            write_predicted_batch(sink.as_mut(), &mut stats, &result?, max_fragments)?;
+            write_predicted_batch(
+                sink.as_mut(),
+                &mut stats,
+                &result?,
+                max_fragments,
+                precursor_mz_range,
+            )?;
         }
         sink.finish()?;
         Ok(stats)
@@ -818,13 +941,12 @@ fn run_library(
         let result_tx = result_tx.clone();
         let artifact = Arc::clone(&artifact);
         let context = context.clone();
-        let charges = charges.clone();
         let min_intensity = opts.min_intensity;
         worker_handles.push(thread::spawn(move || loop {
             let work = work_rx.lock().expect("work queue mutex poisoned").recv();
             match work {
                 Ok(Some(batch)) => {
-                    let result = predict_batch(&artifact, &context, &charges, min_intensity, batch);
+                    let result = predict_batch(&artifact, &context, min_intensity, batch);
                     if result_tx.send(result).is_err() {
                         break;
                     }
@@ -840,6 +962,7 @@ fn run_library(
     drop(work_rx);
 
     let mut next_decoy_group = 1usize;
+    let mut precursors_outside_mz_range = 0usize;
     let mut pending: BTreeMap<usize, Vec<PendingPeptide>> = BTreeMap::new();
     let mut peptides_done = 0u64;
     // Set when the workers have gone, which only happens once the writer has failed. The producer
@@ -863,31 +986,48 @@ fn run_library(
         let emit_decoy =
             opts.generate_decoys && !digest.contains(Residues::pseudo_reversed(sequence));
         for peptide in target_forms {
-            // A block per modified form, one ID per charge, since each precursor is its own
-            // target/decoy pair. Assigned even when the decoy is skipped, so a target-only
-            // collision group stays distinguishable from a library built without decoys.
+            // Decided on the target alone and shared with its decoy, which has the same residues
+            // and modifications and so the same mass: one charge list keeps the pair's group IDs
+            // aligned by construction rather than by a second, equal computation.
+            let form_charges = precursor_charges(&peptide, &charges, opts.precursor_mz_range)?;
+            let outside = charges.len() - form_charges.len();
+            precursors_outside_mz_range += outside * (1 + usize::from(emit_decoy));
+            // A form with no precursor in the range costs nothing: no encode, no head pass.
+            if form_charges.is_empty() {
+                continue;
+            }
+            // A block per modified form, one ID per charge it is predicted at, since each
+            // precursor is its own target/decoy pair. Assigned even when the decoy is skipped, so
+            // a target-only collision group stays distinguishable from a library built without
+            // decoys.
             let decoy_group_base = opts.generate_decoys.then(|| {
                 let base = next_decoy_group;
-                next_decoy_group += charges.len();
+                next_decoy_group += form_charges.len();
                 base
             });
+            let decoy = emit_decoy.then(|| pseudo_reverse_peptide(&peptide));
+            if let (Some(decoy), Some(_)) = (&decoy, opts.precursor_mz_range) {
+                assert_same_mass(&peptide, decoy)?;
+            }
             consumers_gone |= !queue_pending(
                 &mut pending,
                 &work_tx,
                 PendingPeptide {
                     source: source.clone(),
-                    peptide: peptide.clone(),
+                    peptide,
+                    charges: form_charges.clone(),
                     decoy: false,
                     decoy_group_base,
                 },
             );
-            if emit_decoy {
+            if let Some(decoy) = decoy {
                 consumers_gone |= !queue_pending(
                     &mut pending,
                     &work_tx,
                     PendingPeptide {
                         source: source.clone(),
-                        peptide: pseudo_reverse_peptide(&peptide),
+                        peptide: decoy,
+                        charges: form_charges,
                         decoy: true,
                         decoy_group_base,
                     },
@@ -929,6 +1069,8 @@ fn run_library(
     let mut stats = writer_handle
         .join()
         .map_err(|_| anyhow::anyhow!("library writer panicked"))??;
+    assert_eq!(stats.precursors_outside_mz_range, 0);
+    stats.precursors_outside_mz_range = precursors_outside_mz_range;
     stats.digest = digest_elapsed;
     stats.load = load_elapsed;
     stats.predict = predict_started.elapsed();
@@ -1014,6 +1156,7 @@ mod tests {
             max_length: 9,
             min_charge: 2,
             max_charge: 2,
+            precursor_mz_range: None,
             fixed_mods: &[],
             variable_mods: &[],
             max_variable_mods: 0,
@@ -1302,6 +1445,151 @@ mod tests {
                 members[1].0.contains("[UNIMOD:35]"),
                 "group {group_id} crosses modified forms: {members:?}"
             );
+        }
+    }
+
+    /// The fixture the range tests share: one peptide, PEPTIDEMR, oxidized or not, at charges 2
+    /// and 3, with decoys. Monoisotopic m/z is about 544 and 552 at charge 2, 363 and 369 at 3.
+    fn ranged_options<'a>(fasta: &'a Path, variable: &'a [String]) -> StreamOptions<'a> {
+        let mut opts = stream_options(fasta);
+        opts.generate_decoys = true;
+        opts.max_charge = 3;
+        opts.variable_mods = variable;
+        opts.max_variable_mods = 1;
+        opts
+    }
+
+    /// An unset range is today's library. A range wide enough to keep everything walks the
+    /// filtered path through the producer and has to land on the same bytes, decoy groups
+    /// included, or the filter is changing something besides which precursors exist.
+    #[test]
+    fn a_range_that_keeps_everything_writes_the_unfiltered_library() {
+        let fasta = tiny_fasta();
+        let variable = vec!["M[UNIMOD:35]".to_string()];
+        let write = |range: Option<PrecursorMzRange>, name: &str| {
+            let out = Scratch::new(name);
+            let mut opts = ranged_options(fasta.path(), &variable);
+            opts.precursor_mz_range = range;
+            let stats = write_library(&LibraryOptions {
+                stream: opts,
+                out: out.path(),
+                config_out: None,
+                before_writing: None,
+            })
+            .unwrap();
+            (std::fs::read(out.path()).unwrap(), stats)
+        };
+        let (unset, unset_stats) = write(None, "unset.tsv");
+        let everything = PrecursorMzRange::new(1.0, 1.0e6).unwrap();
+        let (wide, wide_stats) = write(Some(everything), "wide.tsv");
+        assert_eq!(unset_stats.precursors, 8);
+        assert_eq!(unset_stats.precursors_outside_mz_range, 0);
+        assert_eq!(wide_stats.precursors_outside_mz_range, 0);
+        assert!(unset == wide, "an all-inclusive range changed the library");
+    }
+
+    /// Charge 3 of either form falls below 400, so neither it nor its decoy is predicted; charge
+    /// 2 of both forms stays, each still paired with its decoy under one group ID.
+    #[test]
+    fn a_range_drops_out_of_range_precursors_and_their_decoys() {
+        let fasta = tiny_fasta();
+        let variable = vec!["M[UNIMOD:35]".to_string()];
+        let collected = Arc::new(Mutex::new(Collected::default()));
+        let mut opts = ranged_options(fasta.path(), &variable);
+        opts.precursor_mz_range = Some(PrecursorMzRange::new(400.0, 1000.0).unwrap());
+
+        let stats = stream_library(&opts, CollectingSink(Arc::clone(&collected))).unwrap();
+
+        let pairs = collected.lock().unwrap().pairs.clone();
+        assert_eq!(stats.precursors, 4, "{pairs:?}");
+        assert_eq!(stats.decoys, 2, "{pairs:?}");
+        assert_eq!(stats.precursors_outside_mz_range, 4);
+        assert!(pairs.iter().all(|pair| pair.1 == 2), "{pairs:?}");
+        let mut by_id: BTreeMap<usize, Vec<bool>> = BTreeMap::new();
+        for (_, _, decoy, group_id) in pairs {
+            by_id.entry(group_id.unwrap()).or_default().push(decoy);
+        }
+        assert_eq!(by_id.len(), 2, "{by_id:?}");
+        for (group_id, mut members) in by_id {
+            members.sort_unstable();
+            assert_eq!(members, vec![false, true], "group {group_id}");
+        }
+    }
+
+    /// The range is decided per modified form, not per peptide: at charge 3 the oxidized form
+    /// sits above 365 and the unmodified one below, so only the oxidized form and its decoy stay.
+    #[test]
+    fn a_range_decides_each_modified_form_on_its_own_mass() {
+        let fasta = tiny_fasta();
+        let variable = vec!["M[UNIMOD:35]".to_string()];
+        let collected = Arc::new(Mutex::new(Collected::default()));
+        let mut opts = ranged_options(fasta.path(), &variable);
+        opts.precursor_mz_range = Some(PrecursorMzRange::new(365.0, 1000.0).unwrap());
+
+        stream_library(&opts, CollectingSink(Arc::clone(&collected))).unwrap();
+
+        let pairs = collected.lock().unwrap().pairs.clone();
+        let charge_3: Vec<_> = pairs.iter().filter(|pair| pair.1 == 3).collect();
+        assert_eq!(charge_3.len(), 2, "{pairs:?}");
+        assert!(
+            charge_3.iter().all(|pair| pair.0.contains("UNIMOD:35")),
+            "{pairs:?}"
+        );
+        assert_eq!(
+            charge_3.iter().filter(|pair| pair.2).count(),
+            1,
+            "{pairs:?}"
+        );
+    }
+
+    /// The range is a setting: it reaches the mzSpecLib header and the sidecar, and a check
+    /// against the same options finds the library it describes.
+    #[test]
+    fn the_range_round_trips_through_the_provenance() {
+        let fasta = tiny_fasta();
+        let variable = vec!["M[UNIMOD:35]".to_string()];
+        let range = PrecursorMzRange::new(400.0, 1000.0).unwrap();
+        let options = |range: Option<PrecursorMzRange>| StreamOptions {
+            precursor_mz_range: range,
+            ..ranged_options(fasta.path(), &variable)
+        };
+        let out = Scratch::new("ranged.mzspeclib.txt");
+        let sidecar = Scratch::new("ranged.config.json");
+        write_library(&LibraryOptions {
+            stream: options(None),
+            out: out.path(),
+            config_out: None,
+            before_writing: None,
+        })
+        .unwrap();
+        // An unfiltered library has no key for the range at all.
+        let unfiltered = std::fs::read_to_string(out.path()).unwrap();
+        assert!(!unfiltered.contains("precursor_mz_range"));
+
+        write_library(&LibraryOptions {
+            stream: options(Some(range)),
+            out: out.path(),
+            config_out: Some(sidecar.path()),
+            before_writing: None,
+        })
+        .unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(sidecar.path()).unwrap()).unwrap();
+        let recorded = &json["digestion"]["precursor_mz_range"];
+        assert_eq!(recorded["mz_min"], 400.0);
+        assert_eq!(recorded["mz_max"], 1000.0);
+        let header = std::fs::read_to_string(out.path()).unwrap();
+        assert!(header.contains("digestion.precursor_mz_range.mz_min"));
+
+        assert_eq!(
+            crate::check_library(out.path(), None, &options(Some(range))).unwrap(),
+            crate::LibraryCheck::Same
+        );
+        match crate::check_library(out.path(), None, &options(None)).unwrap() {
+            crate::LibraryCheck::Different(differences) => assert_eq!(differences.len(), 2),
+            other @ (crate::LibraryCheck::Same | crate::LibraryCheck::Unknown) => {
+                panic!("{other:?}")
+            }
         }
     }
 

@@ -5,6 +5,8 @@
 //! added per fragment site for MS2, concatenated for CCS. `ms_context` shifts the MS2 fragment
 //! features; `chrom_context` shifts the RT head; CCS takes no context.
 
+use std::borrow::Borrow;
+
 use anyhow::{anyhow, Result};
 use ndarray::{s, Array1, Array2, Array3, ArrayBase, ArrayView1, Data, Ix1, Ix2};
 
@@ -136,7 +138,12 @@ pub struct EncodedPeptideBatch {
     frag: Array3<f32>,
 }
 
-pub type ChargeOutputs = Vec<(Array2<f32>, f32)>;
+/// One row of a charge-head pass: a peptide of an encoded batch, by row, at one charge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchPrecursor {
+    pub peptide_index: usize,
+    pub charge: i64,
+}
 
 impl<'a> Predictor<'a> {
     pub fn new(art: &'a Artifact) -> Self {
@@ -587,7 +594,10 @@ impl<'a> Predictor<'a> {
     }
 
     /// Encode a non-empty batch whose peptides all have the same residue length.
-    pub fn encode_batch(&self, peptides: &[Peptide]) -> Result<EncodedPeptideBatch> {
+    ///
+    /// Takes owned or borrowed peptides alike, so a caller holding references need not clone them.
+    pub fn encode_batch<P: Borrow<Peptide>>(&self, peptides: &[P]) -> Result<EncodedPeptideBatch> {
+        let peptides: Vec<&Peptide> = peptides.iter().map(Borrow::<Peptide>::borrow).collect();
         let first = peptides
             .first()
             .ok_or_else(|| anyhow!("cannot encode an empty peptide batch"))?;
@@ -611,7 +621,7 @@ impl<'a> Predictor<'a> {
             ));
         }
 
-        let mods = tokenize::mod_arrays(peptides, t)?;
+        let mods = tokenize::mod_arrays(&peptides, t)?;
         let token_emb = self.art.get2("model.token_emb.weight")?;
         let pos_emb = self.art.get2("model.pos_emb.weight")?;
         let mut x = Array3::<f32>::zeros((batch, t, d));
@@ -741,71 +751,74 @@ impl<'a> Predictor<'a> {
         Ok(outputs)
     }
 
-    /// Run charge-specific heads over every peptide in an encoded batch. Output nesting is
-    /// `[peptide][charge]`, matching the input orders.
-    pub fn predict_batch_charges(
+    /// Run the charge-specific heads for a flat list of precursors over an encoded batch: one
+    /// `(spectrum, ccs)` per input precursor, in input order.
+    ///
+    /// Each precursor names its peptide by row in `encoded`, so a peptide is encoded once
+    /// however many of its charges are requested, and a charge nobody requested is never run.
+    pub fn predict_batch_precursors(
         &self,
         encoded: &EncodedPeptideBatch,
-        charges: &[i64],
+        precursors: &[BatchPrecursor],
         ms_shift: Option<&Array1<f32>>,
-    ) -> Result<Vec<ChargeOutputs>> {
+    ) -> Result<Vec<(Array2<f32>, f32)>> {
         let (batch, frag_pos, d) = encoded.frag.dim();
-        if charges.is_empty() {
-            return Ok((0..batch).map(|_| Vec::new()).collect());
+        if precursors.is_empty() {
+            return Ok(Vec::new());
         }
         let cfg = self.cfg();
         let charge_emb = self.art.get2("model.charge_emb.weight")?;
-        let mut ce = Array2::<f32>::zeros((charges.len(), d));
-        for (charge_i, &charge) in charges.iter().enumerate() {
+        for precursor in precursors {
+            let BatchPrecursor {
+                peptide_index,
+                charge,
+            } = *precursor;
+            if peptide_index >= batch {
+                return Err(anyhow!(
+                    "precursor names peptide {peptide_index} of a batch of {batch}"
+                ));
+            }
+            // charge_emb has max_charge + 1 rows. Validate before converting to usize so a
+            // negative charge cannot wrap into an ndarray bounds assertion.
             if charge < 1 || charge as usize > cfg.max_charge {
                 return Err(anyhow!(
                     "charge {charge} is out of range; this model's charge_emb covers 1..={}",
                     cfg.max_charge
                 ));
             }
-            ce.row_mut(charge_i)
-                .assign(&charge_emb.row(charge as usize));
         }
 
-        let mut frag = Array2::<f32>::zeros((batch * charges.len() * frag_pos, d));
-        let mut ccs_in = Array2::<f32>::zeros((batch * charges.len(), 2 * d));
-        for batch_i in 0..batch {
-            for charge_i in 0..charges.len() {
-                let pair_i = batch_i * charges.len() + charge_i;
-                ccs_in
-                    .slice_mut(s![pair_i, 0..d])
-                    .assign(&encoded.pooled.row(batch_i));
-                ccs_in
-                    .slice_mut(s![pair_i, d..2 * d])
-                    .assign(&ce.row(charge_i));
-                for frag_i in 0..frag_pos {
-                    let mut row = frag.row_mut(pair_i * frag_pos + frag_i);
-                    row.assign(&encoded.frag.slice(s![batch_i, frag_i, ..]));
-                    if let Some(shift) = ms_shift {
-                        row += shift;
-                    }
-                    row += &ce.row(charge_i);
+        let mut frag = Array2::<f32>::zeros((precursors.len() * frag_pos, d));
+        let mut ccs_in = Array2::<f32>::zeros((precursors.len(), 2 * d));
+        for (row_i, precursor) in precursors.iter().enumerate() {
+            let embedding = charge_emb.row(precursor.charge as usize);
+            ccs_in
+                .slice_mut(s![row_i, 0..d])
+                .assign(&encoded.pooled.row(precursor.peptide_index));
+            ccs_in.slice_mut(s![row_i, d..2 * d]).assign(&embedding);
+            for frag_i in 0..frag_pos {
+                let mut row = frag.row_mut(row_i * frag_pos + frag_i);
+                row.assign(&encoded.frag.slice(s![precursor.peptide_index, frag_i, ..]));
+                if let Some(shift) = ms_shift {
+                    row += shift;
                 }
+                row += &embedding;
             }
         }
         let mut ms2 = self.head(&frag, "model.ms2_head")?;
         ms2.mapv_inplace(sigmoid);
         let ccs_out = self.head(&ccs_in, "model.ccs_head")?;
 
-        let mut outputs = Vec::with_capacity(batch);
-        for batch_i in 0..batch {
-            let mut peptide_outputs = Vec::with_capacity(charges.len());
-            for charge_i in 0..charges.len() {
-                let pair_i = batch_i * charges.len() + charge_i;
-                let spectrum = ms2
-                    .slice(s![pair_i * frag_pos..(pair_i + 1) * frag_pos, ..])
-                    .to_owned();
-                let ccs =
-                    ccs_out[[pair_i, 0]] * self.art.meta.norm.ccs_std + self.art.meta.norm.ccs_mean;
-                peptide_outputs.push((spectrum, ccs));
-            }
-            outputs.push(peptide_outputs);
+        let mut outputs = Vec::with_capacity(precursors.len());
+        for row_i in 0..precursors.len() {
+            let spectrum = ms2
+                .slice(s![row_i * frag_pos..(row_i + 1) * frag_pos, ..])
+                .to_owned();
+            let ccs =
+                ccs_out[[row_i, 0]] * self.art.meta.norm.ccs_std + self.art.meta.norm.ccs_mean;
+            outputs.push((spectrum, ccs));
         }
+        assert_eq!(outputs.len(), precursors.len());
         Ok(outputs)
     }
 

@@ -218,24 +218,55 @@ pub fn predict_peptide_charges_prepared(
     Ok(predictions)
 }
 
-/// Predict a same-length peptide batch while sharing every dense transformer/head projection.
-pub fn predict_peptide_batch_charges_prepared(
+/// A peptidoform at a particular charge: the thing a spectrum is predicted for.
+#[derive(Clone, Copy, Debug)]
+pub struct Precursor<'a> {
+    pub peptide: &'a peptide::Peptide,
+    pub charge: i64,
+}
+
+/// Predict a batch of precursors whose peptidoforms share one residue length, sharing every
+/// dense transformer and head projection. Returns one prediction per precursor, in input order.
+///
+/// Consecutive precursors of the same peptidoform are encoded once and run through the RT head
+/// once; only the charge-dependent heads run per precursor. Listing a peptidoform's charges
+/// together is therefore what makes them cheap, and nothing else depends on the order.
+pub fn predict_precursors(
     art: &Artifact,
-    peptides: &[peptide::Peptide],
-    charges: &[i64],
+    precursors: &[Precursor<'_>],
     context: &PreparedContext,
     min_intensity: f64,
-) -> Result<Vec<Vec<Prediction>>> {
-    if peptides.is_empty() {
+) -> Result<Vec<Prediction>> {
+    let Some(first) = precursors.first() else {
         return Ok(Vec::new());
-    }
-    let seq_len = peptides[0].sequence.len();
-    if seq_len < 2 || peptides.iter().any(|pep| pep.sequence.len() != seq_len) {
+    };
+    let seq_len = first.peptide.sequence.len();
+    if seq_len < 2
+        || precursors
+            .iter()
+            .any(|precursor| precursor.peptide.sequence.len() != seq_len)
+    {
         anyhow::bail!("batch prediction requires peptides of one shared length >= 2");
     }
+    // Runs of one peptidoform collapse to one encoder row, which each precursor names by index.
+    let mut peptides: Vec<&peptide::Peptide> = Vec::with_capacity(precursors.len());
+    let mut rows: Vec<model::BatchPrecursor> = Vec::with_capacity(precursors.len());
+    for precursor in precursors {
+        let shared = peptides
+            .last()
+            .is_some_and(|last| *last == precursor.peptide);
+        if !shared {
+            peptides.push(precursor.peptide);
+        }
+        rows.push(model::BatchPrecursor {
+            peptide_index: peptides.len() - 1,
+            charge: precursor.charge,
+        });
+    }
+    assert!(peptides.len() <= precursors.len());
     let residue_masses = peptides
         .iter()
-        .map(peptide::Peptide::residue_masses)
+        .map(|peptide| peptide.residue_masses())
         .collect::<Result<Vec<_>>>()?;
     let fragment_mz = residue_masses
         .iter()
@@ -243,11 +274,11 @@ pub fn predict_peptide_batch_charges_prepared(
         .collect::<Vec<_>>();
     let modified_sequences = peptides
         .iter()
-        .map(peptide::Peptide::modified_sequence)
+        .map(|peptide| peptide.modified_sequence())
         .collect::<Vec<_>>();
 
     let predictor = Predictor::new(art);
-    let encoded = predictor.encode_batch(peptides)?;
+    let encoded = predictor.encode_batch(&peptides)?;
     let rt =
         predictor.predict_rt_batch(&encoded, context.chrom_shift.as_ref(), context.chrom_affine)?;
     // See the single-peptide path: one extra pass through the RT head, shared across the batch.
@@ -256,29 +287,30 @@ pub fn predict_peptide_batch_charges_prepared(
     } else {
         None
     };
-    let charge_outputs =
-        predictor.predict_batch_charges(&encoded, charges, context.ms_shift.as_ref())?;
+    let outputs = predictor.predict_batch_precursors(&encoded, &rows, context.ms_shift.as_ref())?;
+    assert_eq!(outputs.len(), rows.len());
     let frag_pos = seq_len - 1;
-    let mut result = Vec::with_capacity(peptides.len());
-    for peptide_i in 0..peptides.len() {
-        let mut predictions = Vec::with_capacity(charges.len());
-        for (&charge, (ms2, ccs)) in charges.iter().zip(charge_outputs[peptide_i].iter()) {
-            predictions.push(assemble_prediction(
+    let predictions: Vec<Prediction> = rows
+        .iter()
+        .zip(outputs)
+        .map(|(row, (ms2, ccs))| {
+            let peptide_i = row.peptide_index;
+            assemble_prediction(
                 &modified_sequences[peptide_i],
                 frag_pos,
                 &residue_masses[peptide_i],
                 &fragment_mz[peptide_i],
-                charge,
-                ms2.clone(),
+                row.charge,
+                ms2,
                 rt[peptide_i],
                 irt.as_ref().map(|irt| irt[peptide_i]),
-                *ccs,
+                ccs,
                 min_intensity,
-            ));
-        }
-        result.push(predictions);
-    }
-    Ok(result)
+            )
+        })
+        .collect();
+    assert_eq!(predictions.len(), precursors.len());
+    Ok(predictions)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -328,5 +360,82 @@ fn assemble_prediction(
         irt,
         ccs,
         fragments: f,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One prediction per precursor, in input order, each one what the single-peptide path
+    /// gives the same peptidoform and charge: grouping runs of a peptidoform into one encoder
+    /// row must not change any number.
+    #[test]
+    fn precursors_are_predicted_in_input_order_as_the_single_peptide_path_predicts_them() {
+        let artifact = load_source(ModelSource::Builtin(BuiltinModel::SmallV0))
+            .unwrap()
+            .artifact;
+        let context = PreparedContext::new(&artifact, None, None).unwrap();
+        let peptides: Vec<peptide::Peptide> = ["PEPTIDEK", "LESLIEKR", "ACDEFGHK"]
+            .iter()
+            .map(|sequence| peptide::Peptide::new((*sequence).to_string(), Vec::new()))
+            .collect();
+        // A run of two charges, a lone one, a peptidoform revisited after another, and charges
+        // out of numeric order.
+        let requested = [(0, 2), (0, 4), (2, 3), (0, 3), (1, 2)];
+        let precursors: Vec<Precursor<'_>> = requested
+            .iter()
+            .map(|&(peptide_i, charge)| Precursor {
+                peptide: &peptides[peptide_i],
+                charge,
+            })
+            .collect();
+
+        let predictions = predict_precursors(&artifact, &precursors, &context, 0.01).unwrap();
+
+        assert_eq!(predictions.len(), requested.len());
+        for (prediction, &(peptide_i, charge)) in predictions.iter().zip(&requested) {
+            let reference =
+                predict_peptide_prepared(&artifact, &peptides[peptide_i], charge, &context, 0.01)
+                    .unwrap();
+            assert_eq!(prediction.peptide, reference.peptide);
+            assert_eq!(prediction.charge, charge);
+            assert_eq!(prediction.precursor_mz, reference.precursor_mz);
+            assert!((prediction.rt - reference.rt).abs() < 1e-4);
+            assert!((prediction.ccs - reference.ccs).abs() < 1e-4);
+            assert_eq!(prediction.fragments.mz, reference.fragments.mz);
+            for (a, b) in prediction
+                .fragments
+                .rel
+                .iter()
+                .zip(&reference.fragments.rel)
+            {
+                assert!((a - b).abs() < 1e-5, "{a} {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn precursors_of_mixed_lengths_are_refused() {
+        let artifact = load_source(ModelSource::Builtin(BuiltinModel::SmallV0))
+            .unwrap()
+            .artifact;
+        let context = PreparedContext::new(&artifact, None, None).unwrap();
+        let short = peptide::Peptide::new("PEPTIDEK".into(), Vec::new());
+        let long = peptide::Peptide::new("PEPTIDEKR".into(), Vec::new());
+        let precursors = [
+            Precursor {
+                peptide: &short,
+                charge: 2,
+            },
+            Precursor {
+                peptide: &long,
+                charge: 2,
+            },
+        ];
+        assert!(predict_precursors(&artifact, &precursors, &context, 0.01).is_err());
+        assert!(predict_precursors(&artifact, &[], &context, 0.01)
+            .unwrap()
+            .is_empty());
     }
 }

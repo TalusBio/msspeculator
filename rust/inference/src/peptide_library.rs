@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use msspeculator_core::peptide::Peptide;
-use msspeculator_core::{predict_peptide_batch_charges_prepared, ModelSource, PreparedContext};
+use msspeculator_core::{predict_precursors, ModelSource, Precursor, PreparedContext};
 
 use crate::diann::DiannSink;
 use crate::library::{
@@ -377,7 +377,8 @@ pub fn write_peptide_library(opts: &PeptideLibraryOptions<'_>) -> Result<Library
         peptides: input_count,
         ..LibraryStats::default()
     };
-    // Grouped by (charge, length): the batch predictor takes one charge and one shared length.
+    // Grouped by (charge, length): the batch predictor needs one shared length, and grouping by
+    // charge as well keeps the row order these libraries have always been written in.
     let mut batches: BTreeMap<(i64, usize), Vec<usize>> = BTreeMap::new();
     for (index, row) in rows.iter().enumerate() {
         batches
@@ -386,22 +387,20 @@ pub fn write_peptide_library(opts: &PeptideLibraryOptions<'_>) -> Result<Library
             .push(index);
     }
     let mut done = 0;
-    for ((charge, _), indices) in batches {
+    for indices in batches.into_values() {
         for chunk in indices.chunks(64) {
-            let peptides: Vec<Peptide> = chunk
+            let precursors: Vec<Precursor<'_>> = chunk
                 .iter()
-                .map(|&index| rows[index].peptide.clone())
+                .map(|&index| Precursor {
+                    peptide: &rows[index].peptide,
+                    charge: rows[index].charge,
+                })
                 .collect();
-            let predictions = predict_peptide_batch_charges_prepared(
-                &loaded.artifact,
-                &peptides,
-                &[charge],
-                &context,
-                opts.min_intensity,
-            )?;
-            for (&index, predicted) in chunk.iter().zip(predictions.iter()) {
+            let predictions =
+                predict_precursors(&loaded.artifact, &precursors, &context, opts.min_intensity)?;
+            assert_eq!(predictions.len(), chunk.len());
+            for (&index, prediction) in chunk.iter().zip(predictions.iter()) {
                 let row = &rows[index];
-                let prediction = &predicted[0];
                 let protein_group = ProteinGroup::new(&row.proteins, &row.members, row.generated);
                 let spectrum = make_spectrum_row(
                     SpectrumIdentity {
