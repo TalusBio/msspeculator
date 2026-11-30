@@ -50,22 +50,28 @@ relative to the base peak. Set it to `0.0` to retain every positive fragment.
 
 ## Reuse context and batch work
 
-Resolve an acquisition context once for repeated calls. Core batch inputs must share a sequence
-length. Grouping by length is the caller's responsibility when using core directly.
+Resolve an acquisition context once for repeated calls. A batch is a flat list of precursors, and
+returns one prediction per precursor in the same order. Their peptidoforms must share a sequence
+length; grouping by length is the caller's responsibility when using core directly. List a
+peptidoform's charges consecutively so it is encoded once.
 
 ```rust,no_run
 use msspeculator_core::{
-    predict_peptide_batch_charges_prepared, Artifact, MsContext, PreparedContext,
+    predict_precursors, Artifact, MsContext, Precursor, PreparedContext,
 };
 use msspeculator_core::peptide::Peptide;
 
 fn run(artifact: &Artifact) -> anyhow::Result<()> {
     let ms = MsContext::Named("Evosep60SPD_heron".into());
     let context = PreparedContext::new(artifact, Some(&ms), None)?;
-    let peptides = vec![Peptide::parse("PEPTIDER")?, Peptide::parse("PEPTIDEK")?];
-    let predictions = predict_peptide_batch_charges_prepared(
-        artifact, &peptides, &[&[2, 3], &[2]], &context, 0.01,
-    )?;
+    let peptider = Peptide::parse("PEPTIDER")?;
+    let peptidek = Peptide::parse("PEPTIDEK")?;
+    let precursors = [
+        Precursor { peptide: &peptider, charge: 2 },
+        Precursor { peptide: &peptider, charge: 3 },
+        Precursor { peptide: &peptidek, charge: 2 },
+    ];
+    let predictions = predict_precursors(artifact, &precursors, &context, 0.01)?;
     println!("{}", predictions.len());
     Ok(())
 }

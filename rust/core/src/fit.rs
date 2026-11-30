@@ -6,7 +6,7 @@
 //!
 //! Two properties of the forward path make it cheap. [`Predictor::encode`] is charge- and
 //! context-independent, so the backbone is paid once per library and cached. Context then enters
-//! only at [`Predictor::predict_batch_charges`], which is two small linears. An objective
+//! only at [`Predictor::predict_batch_precursors`], which is two small linears. An objective
 //! evaluation costs a head pass, not a model pass, and brute-forcing the gradient by finite
 //! differences is affordable.
 //!
@@ -22,7 +22,7 @@ use anyhow::{anyhow, Result};
 use ndarray::{Array1, Array2, Array3};
 
 use crate::artifact::Artifact;
-use crate::model::{EncodedPeptideBatch, Predictor};
+use crate::model::{BatchPrecursor, EncodedPeptideBatch, Predictor};
 use crate::speclib::LibraryPrecursor;
 use crate::split::{assign_split, Split, SplitConfig};
 
@@ -81,7 +81,9 @@ pub struct FitReport {
 /// One same-length, same-charge group: the backbone output, and the library's grid beside it.
 struct Group {
     encoded: EncodedPeptideBatch,
-    charge: i64,
+    /// One per member, in row order: each row of `encoded` at the group's charge. Built once,
+    /// since every objective evaluation runs the heads over the same rows.
+    precursors: Vec<BatchPrecursor>,
     /// `[precursor, site, ion]`, on the same grid `Predictor` emits.
     observed: Array3<f32>,
 }
@@ -123,7 +125,7 @@ fn groups_for(
         for chunk in members.chunks(batch_size) {
             let peptides: Vec<_> = chunk
                 .iter()
-                .map(|&index| precursors[index].peptide.clone())
+                .map(|&index| &precursors[index].peptide)
                 .collect();
             let encoded = predictor.encode_batch(&peptides)?;
             let sites = length - 1;
@@ -138,9 +140,15 @@ fn groups_for(
                     }
                 }
             }
+            let charge_precursors = (0..chunk.len())
+                .map(|peptide_index| BatchPrecursor {
+                    peptide_index,
+                    charge,
+                })
+                .collect();
             groups.push(Group {
                 encoded,
-                charge,
+                precursors: charge_precursors,
                 observed,
             });
         }
@@ -153,11 +161,11 @@ fn predict_group(
     predictor: &Predictor<'_>,
     group: &Group,
     shift: &Array1<f32>,
-) -> Result<Vec<crate::model::ChargeOutputs>> {
-    let charge = [group.charge];
+) -> Result<Vec<(Array2<f32>, f32)>> {
     let members = group.observed.len_of(ndarray::Axis(0));
-    let charges = vec![&charge[..]; members];
-    let outputs = predictor.predict_batch_charges(&group.encoded, &charges, Some(shift))?;
+    assert_eq!(group.precursors.len(), members);
+    let outputs =
+        predictor.predict_batch_precursors(&group.encoded, &group.precursors, Some(shift))?;
     assert_eq!(outputs.len(), members);
     Ok(outputs)
 }
@@ -169,10 +177,7 @@ fn objective(predictor: &Predictor<'_>, groups: &[Group], context: &Array1<f32>)
     let mut count = 0usize;
     for group in groups {
         let outputs = predict_group(predictor, group, &shift)?;
-        for (row, charge_outputs) in outputs.iter().enumerate() {
-            let (predicted, _ccs) = charge_outputs
-                .first()
-                .ok_or_else(|| anyhow!("one requested charge yields one output"))?;
+        for (row, (predicted, _ccs)) in outputs.iter().enumerate() {
             let truth = group.observed.index_axis(ndarray::Axis(0), row).to_owned();
             total += 1.0 - cosine(predicted, &truth) as f64;
             count += 1;
@@ -194,10 +199,7 @@ fn median_spectral_angle(
     let mut angles: Vec<f32> = Vec::new();
     for group in groups {
         let outputs = predict_group(predictor, group, &shift)?;
-        for (row, charge_outputs) in outputs.iter().enumerate() {
-            let (predicted, _ccs) = charge_outputs
-                .first()
-                .ok_or_else(|| anyhow!("one requested charge yields one output"))?;
+        for (row, (predicted, _ccs)) in outputs.iter().enumerate() {
             let truth = group.observed.index_axis(ndarray::Axis(0), row).to_owned();
             angles.push(spectral_angle(predicted, &truth));
         }

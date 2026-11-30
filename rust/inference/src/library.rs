@@ -10,8 +10,7 @@ use anyhow::{bail, Context, Result};
 use msspeculator_core::peptide::{ModSpec, Peptide, Site};
 use msspeculator_core::proforma::{parse_modification_rule, ModificationRule, ModificationTarget};
 use msspeculator_core::{
-    predict_peptide_batch_charges_prepared, Artifact, ModelSource, MsContext, Prediction,
-    PreparedContext,
+    predict_precursors, Artifact, ModelSource, MsContext, Precursor, Prediction, PreparedContext,
 };
 
 use crate::progress::{Phase, ProgressFn, Reporter};
@@ -658,40 +657,35 @@ fn predict_batch(
     min_intensity: f64,
     batch: Vec<PendingPeptide>,
 ) -> Result<Vec<PredictedPeptide>> {
-    let (metadata, (peptides, charges)): (Vec<_>, (Vec<_>, Vec<_>)) = batch
+    // Each peptidoform's charges are listed together, so the predictor encodes it once.
+    let precursor_count = batch.iter().map(|item| item.charges.len()).sum();
+    let mut precursors: Vec<Precursor<'_>> = Vec::with_capacity(precursor_count);
+    for item in &batch {
+        for &charge in &item.charges {
+            precursors.push(Precursor {
+                peptide: &item.peptide,
+                charge,
+            });
+        }
+    }
+    let predictions = predict_precursors(artifact, &precursors, context, min_intensity)?;
+    assert_eq!(predictions.len(), precursor_count);
+    // Handed back in the order they were asked for, so each peptidoform takes the next
+    // `charges.len()` of them. The peptides were only borrowed for the call, so each one survives
+    // to be handed on: a sink spells its own peptidoform, and nothing has to be rendered twice.
+    let mut predictions = predictions.into_iter();
+    let predicted: Vec<PredictedPeptide> = batch
         .into_iter()
-        .map(|item| {
-            (
-                (item.source, item.decoy, item.decoy_group_base),
-                (item.peptide, item.charges),
-            )
+        .map(|item| PredictedPeptide {
+            predictions: predictions.by_ref().take(item.charges.len()).collect(),
+            source: item.source,
+            peptide: item.peptide,
+            decoy: item.decoy,
+            decoy_group_base: item.decoy_group_base,
         })
-        .unzip();
-    let charge_lists: Vec<&[i64]> = charges.iter().map(Vec::as_slice).collect();
-    let predictions = predict_peptide_batch_charges_prepared(
-        artifact,
-        &peptides,
-        &charge_lists,
-        context,
-        min_intensity,
-    )?;
-    assert_eq!(predictions.len(), peptides.len());
-    // The peptides are borrowed by the call above rather than consumed, so each one survives to
-    // be handed on: a sink spells its own peptidoform, and nothing has to be rendered twice.
-    Ok(metadata
-        .into_iter()
-        .zip(peptides)
-        .zip(predictions)
-        .map(
-            |(((source, decoy, decoy_group_base), peptide), predictions)| PredictedPeptide {
-                source,
-                peptide,
-                predictions,
-                decoy,
-                decoy_group_base,
-            },
-        )
-        .collect())
+        .collect();
+    assert!(predictions.next().is_none());
+    Ok(predicted)
 }
 
 fn write_predicted_batch(
@@ -1541,7 +1535,11 @@ mod tests {
             charge_3.iter().all(|pair| pair.0.contains("UNIMOD:35")),
             "{pairs:?}"
         );
-        assert_eq!(charge_3.iter().filter(|pair| pair.2).count(), 1, "{pairs:?}");
+        assert_eq!(
+            charge_3.iter().filter(|pair| pair.2).count(),
+            1,
+            "{pairs:?}"
+        );
     }
 
     /// The range is a setting: it reaches the mzSpecLib header and the sidecar, and a check
