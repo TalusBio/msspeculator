@@ -1522,6 +1522,28 @@ mod tests {
         }
     }
 
+    /// The range is decided per modified form, not per peptide: at charge 3 the oxidized form
+    /// sits above 365 and the unmodified one below, so only the oxidized form and its decoy stay.
+    #[test]
+    fn a_range_decides_each_modified_form_on_its_own_mass() {
+        let fasta = tiny_fasta();
+        let variable = vec!["M[UNIMOD:35]".to_string()];
+        let collected = Arc::new(Mutex::new(Collected::default()));
+        let mut opts = ranged_options(fasta.path(), &variable);
+        opts.precursor_mz_range = Some(PrecursorMzRange::new(365.0, 1000.0).unwrap());
+
+        stream_library(&opts, CollectingSink(Arc::clone(&collected))).unwrap();
+
+        let pairs = collected.lock().unwrap().pairs.clone();
+        let charge_3: Vec<_> = pairs.iter().filter(|pair| pair.1 == 3).collect();
+        assert_eq!(charge_3.len(), 2, "{pairs:?}");
+        assert!(
+            charge_3.iter().all(|pair| pair.0.contains("UNIMOD:35")),
+            "{pairs:?}"
+        );
+        assert_eq!(charge_3.iter().filter(|pair| pair.2).count(), 1, "{pairs:?}");
+    }
+
     /// The range is a setting: it reaches the mzSpecLib header and the sidecar, and a check
     /// against the same options finds the library it describes.
     #[test]
