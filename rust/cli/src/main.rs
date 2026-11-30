@@ -224,7 +224,8 @@ struct LibraryArgs {
     #[arg(long, default_value_t = 4, conflicts_with = "peptides")]
     max_charge: i64,
     /// Keep only precursors whose monoisotopic m/z is at least this (inclusive), so precursors
-    /// outside the acquisition's range are never predicted. Requires `--max-precursor-mz`.
+    /// outside the acquisition's range are never predicted. Requires `--max-precursor-mz`. FASTA
+    /// input only.
     #[arg(
         long,
         value_name = "MZ",

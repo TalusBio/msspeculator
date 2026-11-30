@@ -64,7 +64,7 @@ fn run(artifact: &Artifact) -> anyhow::Result<()> {
     let context = PreparedContext::new(artifact, Some(&ms), None)?;
     let peptides = vec![Peptide::parse("PEPTIDER")?, Peptide::parse("PEPTIDEK")?];
     let predictions = predict_peptide_batch_charges_prepared(
-        artifact, &peptides, &[2, 3], &context, 0.01,
+        artifact, &peptides, &[&[2, 3], &[2]], &context, 0.01,
     )?;
     println!("{}", predictions.len());
     Ok(())
@@ -111,8 +111,10 @@ fn run() -> anyhow::Result<()> {
             max_variable_mods: 1,
             max_fragments: None,
             generate_decoys: false,
+            precursor_mz_window: None,
             progress: None,
         },
+        before_writing: None,
     })?;
     println!("{} precursors", stats.precursors);
     Ok(())
