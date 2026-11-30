@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use msspeculator_core::Artifact;
 use serde_json::Value;
 
-use crate::library::{LibraryStats, StreamOptions};
+use crate::library::{LibraryStats, PrecursorMzWindow, StreamOptions};
 
 /// What produced a library, and from what.
 ///
@@ -123,6 +123,15 @@ pub struct Digestion {
     pub max_length: usize,
     pub min_charge: i64,
     pub max_charge: i64,
+    /// Which of those precursors the library kept, by m/z: `mz_min`, `mz_max`,
+    /// `padding_lower_da` and `padding_upper_da`, all four recorded whenever a window was set.
+    ///
+    /// Omitted rather than null when unset, against the rule above: libraries built before this
+    /// knob existed have no such key, and a null would make every one of them differ from a
+    /// rebuild with the same settings. Omitted reads the same as an old library, which is what an
+    /// unset window produces.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub precursor_mz_window: Option<PrecursorMzWindow>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -330,6 +339,7 @@ impl Settings {
                 max_length: opts.max_length,
                 min_charge: opts.min_charge,
                 max_charge: opts.max_charge,
+                precursor_mz_window: opts.precursor_mz_window,
             }),
             modifications: Some(Modifications {
                 fixed: opts.fixed_mods.to_vec(),
@@ -577,6 +587,12 @@ pub(crate) mod tests {
                     max_length: 30,
                     min_charge: 2,
                     max_charge: 4,
+                    precursor_mz_window: Some(
+                        PrecursorMzWindow::new(400.0, 1000.0)
+                            .unwrap()
+                            .padded(14.01565, 2.0067)
+                            .unwrap(),
+                    ),
                 }),
                 modifications: Some(Modifications {
                     fixed: vec!["C[UNIMOD:4]".into()],
@@ -685,6 +701,10 @@ pub(crate) mod tests {
                 "digestion.min_charge",
                 "digestion.min_length",
                 "digestion.missed_cleavages",
+                "digestion.precursor_mz_window.mz_max",
+                "digestion.precursor_mz_window.mz_min",
+                "digestion.precursor_mz_window.padding_lower_da",
+                "digestion.precursor_mz_window.padding_upper_da",
                 "fragments.max_fragments",
                 "fragments.min_intensity",
                 "generator.commit",
@@ -754,6 +774,11 @@ pub(crate) mod tests {
         };
         bare.retention.raw = None;
         bare.settings.fragments.max_fragments = None;
+        bare.settings
+            .digestion
+            .as_mut()
+            .expect("the sample digests")
+            .precursor_mz_window = None;
         let json = bare.to_json();
         for key in ["/context/ms", "/context/chrom", "/retention/raw"] {
             assert_eq!(json.pointer(key), Some(&serde_json::Value::Null), "{key}");
@@ -762,6 +787,9 @@ pub(crate) mod tests {
             json.pointer("/fragments/max_fragments"),
             Some(&serde_json::Value::Null)
         );
+        // The one omitted knob: libraries from before the window existed have no key for it, and an
+        // unset window must read the same as they do.
+        assert!(json.pointer("/digestion/precursor_mz_window").is_none());
         // Counts are absent entirely, not null: they are not a question anyone declined.
         assert!(json.pointer("/output/precursors").is_none());
 

@@ -377,7 +377,8 @@ pub fn write_peptide_library(opts: &PeptideLibraryOptions<'_>) -> Result<Library
         peptides: input_count,
         ..LibraryStats::default()
     };
-    // Grouped by (charge, length): the batch predictor takes one charge and one shared length.
+    // Grouped by (charge, length): the batch predictor needs one shared length, and grouping by
+    // charge as well keeps the row order these libraries have always been written in.
     let mut batches: BTreeMap<(i64, usize), Vec<usize>> = BTreeMap::new();
     for (index, row) in rows.iter().enumerate() {
         batches
@@ -392,10 +393,12 @@ pub fn write_peptide_library(opts: &PeptideLibraryOptions<'_>) -> Result<Library
                 .iter()
                 .map(|&index| rows[index].peptide.clone())
                 .collect();
+            let charge = [charge];
+            let charges = vec![&charge[..]; peptides.len()];
             let predictions = predict_peptide_batch_charges_prepared(
                 &loaded.artifact,
                 &peptides,
-                &[charge],
+                &charges,
                 &context,
                 opts.min_intensity,
             )?;

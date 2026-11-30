@@ -29,6 +29,11 @@ _Avoid_: writer, exporter, format handler
 **Precursor**:
 A peptidoform at a particular charge. The thing a spectrum is predicted for.
 
+**Precursor m/z window**:
+Which precursors a library keeps, by monoisotopic m/z: an inclusive range, optionally widened at
+each end by a mass divided by the charge so an isotope envelope reaching into the range still
+counts. Precursors outside it are never predicted.
+
 **Decoy**:
 A pseudo-reversed peptidoform emitted alongside its target so a search engine can estimate false
 discovery. Skipped when its stripped sequence collides with a real target.

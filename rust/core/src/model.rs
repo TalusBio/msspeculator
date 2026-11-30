@@ -741,71 +741,94 @@ impl<'a> Predictor<'a> {
         Ok(outputs)
     }
 
-    /// Run charge-specific heads over every peptide in an encoded batch. Output nesting is
-    /// `[peptide][charge]`, matching the input orders.
+    /// Run charge-specific heads over every peptide in an encoded batch, each peptide at its own
+    /// charges. `charges[i]` lists the charges for peptide `i`, so its length must equal the
+    /// batch's. Output nesting is `[peptide][charge]`, matching the input orders.
+    ///
+    /// Per peptide rather than one list for the whole batch, so a caller that only wants some
+    /// precursors of a peptidoform (for example those inside an acquisition's m/z range) never
+    /// pays for the others: every requested (peptide, charge) pair is one row of the two head
+    /// multiplications, and nothing else is.
     pub fn predict_batch_charges(
         &self,
         encoded: &EncodedPeptideBatch,
-        charges: &[i64],
+        charges: &[&[i64]],
         ms_shift: Option<&Array1<f32>>,
     ) -> Result<Vec<ChargeOutputs>> {
         let (batch, frag_pos, d) = encoded.frag.dim();
-        if charges.is_empty() {
+        if charges.len() != batch {
+            return Err(anyhow!(
+                "one charge list per peptide: got {} lists for a batch of {batch}",
+                charges.len()
+            ));
+        }
+        let pair_count: usize = charges
+            .iter()
+            .map(|peptide_charges| peptide_charges.len())
+            .sum();
+        if pair_count == 0 {
             return Ok((0..batch).map(|_| Vec::new()).collect());
         }
         let cfg = self.cfg();
         let charge_emb = self.art.get2("model.charge_emb.weight")?;
-        let mut ce = Array2::<f32>::zeros((charges.len(), d));
-        for (charge_i, &charge) in charges.iter().enumerate() {
+        for &charge in charges
+            .iter()
+            .flat_map(|peptide_charges| peptide_charges.iter())
+        {
+            // charge_emb has max_charge + 1 rows. Validate before converting to usize so a
+            // negative charge cannot wrap into an ndarray bounds assertion.
             if charge < 1 || charge as usize > cfg.max_charge {
                 return Err(anyhow!(
                     "charge {charge} is out of range; this model's charge_emb covers 1..={}",
                     cfg.max_charge
                 ));
             }
-            ce.row_mut(charge_i)
-                .assign(&charge_emb.row(charge as usize));
         }
 
-        let mut frag = Array2::<f32>::zeros((batch * charges.len() * frag_pos, d));
-        let mut ccs_in = Array2::<f32>::zeros((batch * charges.len(), 2 * d));
-        for batch_i in 0..batch {
-            for charge_i in 0..charges.len() {
-                let pair_i = batch_i * charges.len() + charge_i;
+        // Pairs are laid out peptide-major, charges in request order, so the output split below
+        // walks the same sequence.
+        let mut frag = Array2::<f32>::zeros((pair_count * frag_pos, d));
+        let mut ccs_in = Array2::<f32>::zeros((pair_count, 2 * d));
+        let mut pair_i = 0;
+        for (batch_i, peptide_charges) in charges.iter().enumerate() {
+            for &charge in peptide_charges.iter() {
+                let embedding = charge_emb.row(charge as usize);
                 ccs_in
                     .slice_mut(s![pair_i, 0..d])
                     .assign(&encoded.pooled.row(batch_i));
-                ccs_in
-                    .slice_mut(s![pair_i, d..2 * d])
-                    .assign(&ce.row(charge_i));
+                ccs_in.slice_mut(s![pair_i, d..2 * d]).assign(&embedding);
                 for frag_i in 0..frag_pos {
                     let mut row = frag.row_mut(pair_i * frag_pos + frag_i);
                     row.assign(&encoded.frag.slice(s![batch_i, frag_i, ..]));
                     if let Some(shift) = ms_shift {
                         row += shift;
                     }
-                    row += &ce.row(charge_i);
+                    row += &embedding;
                 }
+                pair_i += 1;
             }
         }
+        assert_eq!(pair_i, pair_count);
         let mut ms2 = self.head(&frag, "model.ms2_head")?;
         ms2.mapv_inplace(sigmoid);
         let ccs_out = self.head(&ccs_in, "model.ccs_head")?;
 
         let mut outputs = Vec::with_capacity(batch);
-        for batch_i in 0..batch {
-            let mut peptide_outputs = Vec::with_capacity(charges.len());
-            for charge_i in 0..charges.len() {
-                let pair_i = batch_i * charges.len() + charge_i;
+        let mut pair_i = 0;
+        for peptide_charges in charges {
+            let mut peptide_outputs = Vec::with_capacity(peptide_charges.len());
+            for _ in peptide_charges.iter() {
                 let spectrum = ms2
                     .slice(s![pair_i * frag_pos..(pair_i + 1) * frag_pos, ..])
                     .to_owned();
                 let ccs =
                     ccs_out[[pair_i, 0]] * self.art.meta.norm.ccs_std + self.art.meta.norm.ccs_mean;
                 peptide_outputs.push((spectrum, ccs));
+                pair_i += 1;
             }
             outputs.push(peptide_outputs);
         }
+        assert_eq!(pair_i, pair_count);
         Ok(outputs)
     }
 

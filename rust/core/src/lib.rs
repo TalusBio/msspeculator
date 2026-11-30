@@ -219,13 +219,25 @@ pub fn predict_peptide_charges_prepared(
 }
 
 /// Predict a same-length peptide batch while sharing every dense transformer/head projection.
+///
+/// `charges[i]` lists the charges peptide `i` is predicted at, parallel to `peptides`; the
+/// result is `[peptide][charge]` in the same orders. Only the requested precursors are run
+/// through the charge-dependent heads, so a caller filtering precursors asks for fewer charges
+/// rather than predicting them and throwing them away.
 pub fn predict_peptide_batch_charges_prepared(
     art: &Artifact,
     peptides: &[peptide::Peptide],
-    charges: &[i64],
+    charges: &[&[i64]],
     context: &PreparedContext,
     min_intensity: f64,
 ) -> Result<Vec<Vec<Prediction>>> {
+    if charges.len() != peptides.len() {
+        anyhow::bail!(
+            "one charge list per peptide: got {} lists for {} peptides",
+            charges.len(),
+            peptides.len()
+        );
+    }
     if peptides.is_empty() {
         return Ok(Vec::new());
     }
@@ -261,8 +273,10 @@ pub fn predict_peptide_batch_charges_prepared(
     let frag_pos = seq_len - 1;
     let mut result = Vec::with_capacity(peptides.len());
     for peptide_i in 0..peptides.len() {
-        let mut predictions = Vec::with_capacity(charges.len());
-        for (&charge, (ms2, ccs)) in charges.iter().zip(charge_outputs[peptide_i].iter()) {
+        let peptide_charges = charges[peptide_i];
+        assert_eq!(peptide_charges.len(), charge_outputs[peptide_i].len());
+        let mut predictions = Vec::with_capacity(peptide_charges.len());
+        for (&charge, (ms2, ccs)) in peptide_charges.iter().zip(charge_outputs[peptide_i].iter()) {
             predictions.push(assemble_prediction(
                 &modified_sequences[peptide_i],
                 frag_pos,
@@ -328,5 +342,75 @@ fn assemble_prediction(
         irt,
         ccs,
         fragments: f,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each peptide in a batch is predicted at its own charges and only those: the result for
+    /// every requested (peptide, charge) pair is what the uniform-charge path gives that pair,
+    /// and a peptide asking for no charge gets no prediction.
+    #[test]
+    fn a_batch_predicts_each_peptide_at_its_own_charges() {
+        let artifact = load_source(ModelSource::Builtin(BuiltinModel::SmallV0))
+            .unwrap()
+            .artifact;
+        let context = PreparedContext::new(&artifact, None, None).unwrap();
+        let peptides: Vec<peptide::Peptide> = ["PEPTIDEK", "LESLIEKR", "ACDEFGHK"]
+            .iter()
+            .map(|sequence| peptide::Peptide::new((*sequence).to_string(), Vec::new()))
+            .collect();
+        let uniform = [2_i64, 3, 4];
+        let all = predict_peptide_batch_charges_prepared(
+            &artifact,
+            &peptides,
+            &[&uniform[..]; 3],
+            &context,
+            0.01,
+        )
+        .unwrap();
+        let per_peptide: [&[i64]; 3] = [&[2, 4], &[], &[3]];
+        let some = predict_peptide_batch_charges_prepared(
+            &artifact,
+            &peptides,
+            &per_peptide,
+            &context,
+            0.01,
+        )
+        .unwrap();
+
+        assert_eq!(some.len(), 3);
+        for (peptide_i, charges) in per_peptide.iter().enumerate() {
+            let got: Vec<i64> = some[peptide_i].iter().map(|p| p.charge).collect();
+            assert_eq!(&got, charges, "peptide {peptide_i}");
+            for prediction in &some[peptide_i] {
+                let reference = all[peptide_i]
+                    .iter()
+                    .find(|p| p.charge == prediction.charge)
+                    .unwrap();
+                assert_eq!(prediction.precursor_mz, reference.precursor_mz);
+                assert!((prediction.ccs - reference.ccs).abs() < 1e-4);
+                assert_eq!(prediction.fragments.mz, reference.fragments.mz);
+                for (a, b) in prediction
+                    .fragments
+                    .rel
+                    .iter()
+                    .zip(&reference.fragments.rel)
+                {
+                    assert!((a - b).abs() < 1e-5, "{a} {b}");
+                }
+            }
+        }
+
+        let mismatched = predict_peptide_batch_charges_prepared(
+            &artifact,
+            &peptides,
+            &[&uniform[..]; 2],
+            &context,
+            0.01,
+        );
+        assert!(mismatched.is_err());
     }
 }

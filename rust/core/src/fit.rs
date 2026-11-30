@@ -148,14 +148,27 @@ fn groups_for(
     Ok(groups)
 }
 
+/// Run the charge heads for one group, every member at the group's one charge.
+fn predict_group(
+    predictor: &Predictor<'_>,
+    group: &Group,
+    shift: &Array1<f32>,
+) -> Result<Vec<crate::model::ChargeOutputs>> {
+    let charge = [group.charge];
+    let members = group.observed.len_of(ndarray::Axis(0));
+    let charges = vec![&charge[..]; members];
+    let outputs = predictor.predict_batch_charges(&group.encoded, &charges, Some(shift))?;
+    assert_eq!(outputs.len(), members);
+    Ok(outputs)
+}
+
 /// Mean `1 - cosine` over a set of groups, with `context` applied.
 fn objective(predictor: &Predictor<'_>, groups: &[Group], context: &Array1<f32>) -> Result<f32> {
     let shift = predictor.context_shift(context.view())?;
     let mut total = 0.0f64;
     let mut count = 0usize;
     for group in groups {
-        let outputs =
-            predictor.predict_batch_charges(&group.encoded, &[group.charge], Some(&shift))?;
+        let outputs = predict_group(predictor, group, &shift)?;
         for (row, charge_outputs) in outputs.iter().enumerate() {
             let (predicted, _ccs) = charge_outputs
                 .first()
@@ -180,8 +193,7 @@ fn median_spectral_angle(
     let shift = predictor.context_shift(context.view())?;
     let mut angles: Vec<f32> = Vec::new();
     for group in groups {
-        let outputs =
-            predictor.predict_batch_charges(&group.encoded, &[group.charge], Some(&shift))?;
+        let outputs = predict_group(predictor, group, &shift)?;
         for (row, charge_outputs) in outputs.iter().enumerate() {
             let (predicted, _ccs) = charge_outputs
                 .first()

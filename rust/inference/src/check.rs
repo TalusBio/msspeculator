@@ -233,6 +233,7 @@ mod tests {
             max_length: 30,
             min_charge: 2,
             max_charge: 4,
+            precursor_mz_window: None,
             fixed_mods: &[],
             variable_mods: &[],
             max_variable_mods: 1,
@@ -336,7 +337,8 @@ mod tests {
         // the struct's lifetime is higher-ranked, and every borrowed field a knob assigns would
         // have to be `'static`.
         type Knob<'a> = dyn Fn(&mut StreamOptions<'a>) + 'a;
-        let knobs: [(&str, &Knob<'_>); 16] = [
+        let window = crate::library::PrecursorMzWindow::new(400.0, 1000.0).unwrap();
+        let knobs: [(&str, &Knob<'_>); 17] = [
             ("model", &|o| {
                 o.model = ModelSource::File(weights.path().into());
             }),
@@ -350,6 +352,9 @@ mod tests {
             ("max_length", &|o| o.max_length = 25),
             ("min_charge", &|o| o.min_charge = 3),
             ("max_charge", &|o| o.max_charge = 5),
+            ("precursor_mz_window", &|o| {
+                o.precursor_mz_window = Some(window)
+            }),
             ("fixed_mods", &|o| o.fixed_mods = &mods),
             ("variable_mods", &|o| o.variable_mods = &mods),
             ("max_variable_mods", &|o| o.max_variable_mods = 2),
