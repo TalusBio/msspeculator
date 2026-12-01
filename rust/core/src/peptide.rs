@@ -963,7 +963,10 @@ mod tests {
     #[test]
     fn explicit_light_isotope_removal_reduces_labelled_atoms() {
         let peptide = crate::proforma::parse_peptide("<13C>AC[Formula:[13C2][12C-2]]").unwrap();
-        assert_eq!(peptide.label_counts(IsotopeLabel::Carbon13).unwrap(), [3, 1]);
+        assert_eq!(
+            peptide.label_counts(IsotopeLabel::Carbon13).unwrap(),
+            [3, 1]
+        );
     }
 
     /// Modification atoms are labelled too, but only those of unspecified isotope: TMT6plex

@@ -855,7 +855,12 @@ pub fn write_library(opts: &LibraryOptions<'_>) -> Result<LibraryStats> {
     // DIA-NN's modified-peptide spelling has no global isotope label, so a labelled library
     // written as DIA-NN TSV would be read back unlabelled. Refused before the file is created.
     if format == LibraryFormat::DiannTsv {
-        for rule in opts.stream.fixed_mods.iter().chain(opts.stream.variable_mods) {
+        for rule in opts
+            .stream
+            .fixed_mods
+            .iter()
+            .chain(opts.stream.variable_mods)
+        {
             if matches!(parse_library_rule(rule)?, LibraryRule::Labels(_)) {
                 bail!(
                     "global label rule {rule:?} needs mzSpecLib output (.mzspeclib.txt or \
