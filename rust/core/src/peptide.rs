@@ -364,6 +364,19 @@ impl IsotopeLabels {
         self.mask == 0
     }
 
+    /// Every label in either set.
+    #[must_use]
+    pub fn union(self, other: IsotopeLabels) -> IsotopeLabels {
+        IsotopeLabels {
+            mask: self.mask | other.mask,
+        }
+    }
+
+    /// Whether the two sets share a label.
+    pub fn intersects(self, other: IsotopeLabels) -> bool {
+        self.mask & other.mask != 0
+    }
+
     /// The labels present, in [`IsotopeLabel::ALL`] order.
     pub fn iter(self) -> impl Iterator<Item = IsotopeLabel> {
         IsotopeLabel::ALL

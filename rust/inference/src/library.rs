@@ -7,8 +7,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use msspeculator_core::peptide::{ModSpec, Peptide, Site};
-use msspeculator_core::proforma::{parse_modification_rule, ModificationRule, ModificationTarget};
+use msspeculator_core::peptide::{IsotopeLabels, ModSpec, Peptide, Site};
+use msspeculator_core::proforma::{
+    parse_library_rule, LibraryRule, ModificationRule, ModificationTarget,
+};
 use msspeculator_core::{
     predict_precursors, Artifact, ModelSource, MsContext, Precursor, Prediction, PreparedContext,
 };
@@ -43,8 +45,13 @@ pub struct StreamOptions<'a> {
     /// Applied before prediction: a precursor outside the range is never predicted, and a
     /// modified form with no charge inside it is never queued, target or decoy.
     pub precursor_mz_range: Option<PrecursorMzRange>,
+    /// Fixed rules: site modifications (`C[UNIMOD:4]`) or global isotope labels (`<15N>`), which
+    /// label every peptide.
     pub fixed_mods: &'a [String],
+    /// Variable rules, same syntax. A variable global label emits each peptide both unlabelled and
+    /// labelled, and does not count toward `max_variable_mods`.
     pub variable_mods: &'a [String],
+    /// Maximum variable site placements per peptide; global labels are not placements.
     pub max_variable_mods: usize,
     /// Emit at most this many of the strongest fragments per precursor, or all of them when
     /// `None`. Applied after `min_intensity`, so both bound the transition list independently.
@@ -409,12 +416,93 @@ fn assert_same_mass(target: &Peptide, decoy: &Peptide) -> Result<()> {
     Ok(())
 }
 
+/// The `--fixed-mod` and `--variable-mod` rules, split by kind as the digest applies them.
+struct LibraryRules {
+    fixed: Vec<ModificationRule>,
+    variable: Vec<ModificationRule>,
+    /// The label states every modified form is emitted in: the fixed labels first, then the
+    /// fixed labels plus each variable label rule. A single state without variable labels.
+    label_states: Vec<IsotopeLabels>,
+}
+
+fn library_rules(fixed_mods: &[String], variable_mods: &[String]) -> Result<LibraryRules> {
+    let mut fixed = Vec::with_capacity(fixed_mods.len());
+    let mut fixed_labels = IsotopeLabels::NATURAL;
+    for rule in fixed_mods {
+        match parse_library_rule(rule)? {
+            LibraryRule::Site(site) => fixed.push(site),
+            LibraryRule::Labels(labels) => fixed_labels = fixed_labels.union(labels),
+        }
+    }
+    let mut variable = Vec::with_capacity(variable_mods.len());
+    let mut label_states = Vec::with_capacity(1 + variable_mods.len());
+    label_states.push(fixed_labels);
+    for rule in variable_mods {
+        match parse_library_rule(rule)? {
+            LibraryRule::Site(site) => variable.push(site),
+            LibraryRule::Labels(labels) => {
+                if labels.intersects(fixed_labels) {
+                    bail!(
+                        "variable label rule {rule:?} repeats a fixed label ({}); a label is \
+                         either fixed or variable",
+                        fixed_labels.render()
+                    );
+                }
+                let state = fixed_labels.union(labels);
+                if label_states.contains(&state) {
+                    bail!("variable label rule {rule:?} is given twice");
+                }
+                label_states.push(state);
+            }
+        }
+    }
+    for fixed_rule in &fixed {
+        for variable_rule in &variable {
+            if target_overlap(&fixed_rule.target, &variable_rule.target) {
+                bail!(
+                    "fixed and variable modification rules overlap ({:?} and {:?}); \
+                     use --no-fixed-mods or choose disjoint targets",
+                    fixed_rule.target,
+                    variable_rule.target
+                );
+            }
+        }
+    }
+    // Refused before digesting: a label must count every atom of its element, and a mass-only
+    // delta has no atoms to count, so no peptide carrying both has a correct mass.
+    for labels in &label_states {
+        for label in labels.iter() {
+            for site in fixed.iter().chain(&variable) {
+                site.spec.element_count(label.element()).with_context(|| {
+                    format!(
+                        "modification [{}] cannot be combined with the global label {}",
+                        site.spec.render(),
+                        label.render()
+                    )
+                })?;
+            }
+        }
+    }
+    assert!(!label_states.is_empty());
+    Ok(LibraryRules {
+        fixed,
+        variable,
+        label_states,
+    })
+}
+
+/// Every modified form of `sequence`, each in every label state.
+///
+/// Label states multiply the forms rather than spending `max_variable`: a variable label is one
+/// on/off choice for the whole peptide, not a placement competing with site modifications.
 fn modified_forms(
     sequence: &str,
     fixed_rules: &[ModificationRule],
     variable_rules: &[ModificationRule],
     max_variable: usize,
+    label_states: &[IsotopeLabels],
 ) -> Result<Vec<Peptide>> {
+    assert!(!label_states.is_empty());
     let mut fixed = Vec::new();
     for rule in fixed_rules {
         fixed.extend(
@@ -457,17 +545,18 @@ fn modified_forms(
     for n in 1..=max_variable.min(candidates.len()) {
         choose(&candidates, 0, n, &mut Vec::new(), &mut variable_forms);
     }
-    variable_forms
-        .into_iter()
-        .map(|variable| {
-            let peptide = Peptide::new(
-                sequence.to_string(),
-                fixed.iter().cloned().chain(variable).collect(),
-            );
-            peptide.validate_mod_specs()?;
-            Ok(peptide)
-        })
-        .collect()
+    let mut forms = Vec::with_capacity(variable_forms.len() * label_states.len());
+    for variable in variable_forms {
+        let peptide = Peptide::new(
+            sequence.to_string(),
+            fixed.iter().cloned().chain(variable).collect(),
+        );
+        peptide.validate_mod_specs()?;
+        for &labels in label_states {
+            forms.push(peptide.clone().with_labels(labels));
+        }
+    }
+    Ok(forms)
 }
 
 fn ccs_to_bruker_mobility(ccs: f64, charge: i64, precursor_mz: f64) -> f64 {
@@ -825,28 +914,11 @@ fn run_library(
     make_sink: impl FnOnce(&LibraryProvenance) -> Result<Box<dyn LibrarySink>>,
 ) -> Result<(LibraryStats, LibraryProvenance)> {
     opts.validate()?;
-    let fixed_rules = opts
-        .fixed_mods
-        .iter()
-        .map(|rule| parse_modification_rule(rule))
-        .collect::<Result<Vec<_>>>()?;
-    let variable_rules = opts
-        .variable_mods
-        .iter()
-        .map(|rule| parse_modification_rule(rule))
-        .collect::<Result<Vec<_>>>()?;
-    for fixed in &fixed_rules {
-        for variable in &variable_rules {
-            if target_overlap(&fixed.target, &variable.target) {
-                bail!(
-                    "fixed and variable modification rules overlap ({:?} and {:?}); \
-                     use --no-fixed-mods or choose disjoint targets",
-                    fixed.target,
-                    variable.target
-                );
-            }
-        }
-    }
+    let LibraryRules {
+        fixed: fixed_rules,
+        variable: variable_rules,
+        label_states,
+    } = library_rules(opts.fixed_mods, opts.variable_mods)?;
     let reporter = Reporter::new(opts.progress);
     let digest_started = Instant::now();
     let digest = Arc::new(Digest::read(
@@ -977,6 +1049,7 @@ fn run_library(
             &fixed_rules,
             &variable_rules,
             opts.max_variable_mods,
+            &label_states,
         )?;
         // Whether this peptide contributes a decoy, decided without building one.
         //
@@ -1088,6 +1161,7 @@ mod tests {
     use super::*;
     use crate::progress::Progress;
     use crate::scratch::Scratch;
+    use msspeculator_core::proforma::parse_modification_rule;
 
     /// What an embedding caller looks like: keeps the rows, writes nothing.
     ///
@@ -1450,6 +1524,88 @@ mod tests {
         }
     }
 
+    /// The targets and decoys a build of `tiny_fasta` (PEPTIDEMR, charge 2) writes, sorted.
+    fn labelled_build(fixed: &[String], variable: &[String], max_variable: usize) -> Vec<String> {
+        let fasta = tiny_fasta();
+        let collected = Arc::new(Mutex::new(Collected::default()));
+        let mut opts = stream_options(fasta.path());
+        opts.generate_decoys = true;
+        opts.fixed_mods = fixed;
+        opts.variable_mods = variable;
+        opts.max_variable_mods = max_variable;
+        stream_library(&opts, CollectingSink(Arc::clone(&collected))).unwrap();
+        let mut rows: Vec<String> = collected
+            .lock()
+            .unwrap()
+            .pairs
+            .iter()
+            .map(|(proforma, _, decoy, _)| {
+                format!("{proforma}{}", if *decoy { " decoy" } else { "" })
+            })
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    #[test]
+    fn a_fixed_label_rule_labels_every_digested_peptide_and_its_decoy() {
+        let rows = labelled_build(&["<15N>".to_string()], &[], 0);
+        assert_eq!(rows, ["<15N>PEPTIDEMR", "<15N>PMEDITPER decoy"]);
+        let rows = labelled_build(&["<13C><15N>".to_string()], &[], 0);
+        assert_eq!(rows, ["<13C><15N>PEPTIDEMR", "<13C><15N>PMEDITPER decoy"]);
+    }
+
+    /// A variable label emits every form twice, natural and labelled, and spends none of the
+    /// variable-modification budget: it is one on/off choice per peptide, not a placement.
+    #[test]
+    fn a_variable_label_doubles_every_form_without_spending_the_variable_cap() {
+        let variable = ["M[UNIMOD:35]".to_string(), "<15N>".to_string()];
+        let rows = labelled_build(&[], &variable, 1);
+        assert_eq!(
+            rows,
+            [
+                "<15N>PEPTIDEMR",
+                "<15N>PEPTIDEM[UNIMOD:35]R",
+                "<15N>PMEDITPER decoy",
+                "<15N>PM[UNIMOD:35]EDITPER decoy",
+                "PEPTIDEMR",
+                "PEPTIDEM[UNIMOD:35]R",
+                "PMEDITPER decoy",
+                "PM[UNIMOD:35]EDITPER decoy",
+            ]
+        );
+        let rows = labelled_build(&[], &variable, 0);
+        assert_eq!(
+            rows,
+            [
+                "<15N>PEPTIDEMR",
+                "<15N>PMEDITPER decoy",
+                "PEPTIDEMR",
+                "PMEDITPER decoy",
+            ]
+        );
+    }
+
+    #[test]
+    fn label_rules_that_cannot_be_applied_are_refused_before_digesting() {
+        let strings = |rules: &[&str]| rules.iter().map(ToString::to_string).collect::<Vec<_>>();
+        // A mass-only delta has no atoms for the label to count.
+        let error = library_rules(&strings(&["<15N>"]), &strings(&["M[+15.994915]"]))
+            .err()
+            .expect("label over a mass-only delta");
+        assert!(format!("{error:#}").contains("<15N>"), "{error:#}");
+        // A label is fixed or variable, not both; and a variable label is given once.
+        assert!(library_rules(&strings(&["<15N>"]), &strings(&["<15N>"])).is_err());
+        assert!(library_rules(&strings(&["<15N>"]), &strings(&["<13C><15N>"])).is_err());
+        assert!(library_rules(&[], &strings(&["<15N>", "<15N>"])).is_err());
+        assert!(library_rules(&strings(&["<2H>"]), &[]).is_err());
+        // Fixed labels from several rules apply together; each variable rule is one more state.
+        let rules =
+            library_rules(&strings(&["<13C>", "<15N>"]), &strings(&["<D>", "<18O>"])).unwrap();
+        let states: Vec<String> = rules.label_states.iter().map(|s| s.render()).collect();
+        assert_eq!(states, ["<13C><15N>", "<13C><15N><D>", "<13C><15N><18O>"]);
+    }
+
     /// The fixture the range tests share: one peptide, PEPTIDEMR, oxidized or not, at charges 2
     /// and 3, with decoys. Monoisotopic m/z is about 544 and 552 at charge 2, 363 and 369 at 3.
     fn ranged_options<'a>(fasta: &'a Path, variable: &'a [String]) -> StreamOptions<'a> {
@@ -1614,7 +1770,8 @@ mod tests {
     fn modifications_land_on_the_sites_they_target() {
         let fixed = vec![parse_modification_rule("C[UNIMOD:4]").unwrap()];
         let variable = vec![parse_modification_rule("M[UNIMOD:35]").unwrap()];
-        let forms = modified_forms("ACDM", &fixed, &variable, 1).unwrap();
+        let forms =
+            modified_forms("ACDM", &fixed, &variable, 1, &[IsotopeLabels::NATURAL]).unwrap();
         assert_eq!(forms[1].modified_sequence(), "AC[UNIMOD:4]DM[UNIMOD:35]");
         assert_eq!(
             crate::diann::modified_peptide(&forms[1]),
@@ -1630,7 +1787,7 @@ mod tests {
             parse_modification_rule("STY[UNIMOD:21]").unwrap(),
             parse_modification_rule("M[UNIMOD:35]").unwrap(),
         ];
-        let forms = modified_forms("ACSM", &[], &variable, 3).unwrap();
+        let forms = modified_forms("ACSM", &[], &variable, 3, &[IsotopeLabels::NATURAL]).unwrap();
         // Three independently eligible sites -> C(3,0)+C(3,1)+C(3,2)+C(3,3).
         assert_eq!(forms.len(), 8);
         assert!(forms.iter().any(

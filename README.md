@@ -30,6 +30,18 @@ cargo run --manifest-path rust/Cargo.toml --release -p msspeculator-cli -- \
 Add `--decoys` for pseudo-reversed target-decoy entries. The CLI skips a decoy when its stripped
 sequence collides with a target sequence.
 
+For an isotope-labelled proteome, pass a global label as a modification rule. `--fixed-mod '<15N>'`
+labels every peptide; `--variable-mod '<15N>'` emits each peptide both unlabelled and labelled,
+without counting toward `--max-variable-mods`. Supported labels are `<13C>`, `<15N>`, `<18O>` and
+`<D>`, and one rule may apply several together (`<13C><15N>`). Any `--fixed-mod` or `--variable-mod`
+replaces that option's default, so restate the default to keep it:
+
+```bash
+cargo run --manifest-path rust/Cargo.toml --release -p msspeculator-cli -- \
+  library --fasta yeast.fasta --out yeast-15n.tsv \
+  --fixed-mod 'C[UNIMOD:4]' --fixed-mod '<15N>'
+```
+
 To predict an explicit list, pass a tab-separated file with `proforma` and `protein_ids` columns:
 
 ```tsv
