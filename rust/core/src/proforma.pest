@@ -1,10 +1,18 @@
-peptide = { SOI ~ n_term? ~ residue+ ~ c_term? ~ EOI }
+peptide = { SOI ~ global_label* ~ n_term? ~ residue+ ~ c_term? ~ EOI }
+// ProForma 2 global modification, `<15N>`. The body is captured whole and checked in Rust, so an
+// unsupported label (`<2H>`, `<[UNIMOD:4]@C>`) is refused by name instead of as a syntax error.
+global_label = { "<" ~ global_label_body ~ ">" }
+global_label_body = @{ (!(">" | "<") ~ ANY)+ }
 n_term = { modification ~ "-" }
 c_term = { "-" ~ modification }
 residue = { amino_acid ~ modification* }
 amino_acid = @{ 'A'..'Z' }
 
 modification_rule = { SOI ~ (n_term_rule | c_term_rule | residue_rule) ~ EOI }
+// A library rule is a modification rule or a set of global labels applied together: `<15N>`,
+// `<13C><15N>`.
+library_rule = { SOI ~ (global_label_rule | n_term_rule | c_term_rule | residue_rule) ~ EOI }
+global_label_rule = { global_label+ }
 n_term_rule = { modification ~ "-" }
 c_term_rule = { "-" ~ modification }
 residue_rule = { residue_set ~ modification }

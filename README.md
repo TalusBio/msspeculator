@@ -30,6 +30,19 @@ cargo run --manifest-path rust/Cargo.toml --release -p msspeculator-cli -- \
 Add `--decoys` for pseudo-reversed target-decoy entries. The CLI skips a decoy when its stripped
 sequence collides with a target sequence.
 
+For an isotope-labelled proteome, pass a global label as a modification rule. `--fixed-mod '<15N>'`
+labels every peptide; `--variable-mod '<15N>'` emits each peptide both unlabelled and labelled,
+without counting toward `--max-variable-mods`. Supported labels are `<13C>`, `<15N>`, `<18O>` and
+`<D>`, and one rule may apply several together (`<13C><15N>`). Any `--fixed-mod` or `--variable-mod`
+replaces that option's default, so restate the default to keep it. Labelled libraries need mzSpecLib
+output; DIA-NN TSV has no spelling for a global label:
+
+```bash
+cargo run --manifest-path rust/Cargo.toml --release -p msspeculator-cli -- \
+  library --fasta yeast.fasta --out yeast-15n.mzspeclib.txt \
+  --fixed-mod 'C[UNIMOD:4]' --fixed-mod '<15N>'
+```
+
 To predict an explicit list, pass a tab-separated file with `proforma` and `protein_ids` columns:
 
 ```tsv
@@ -37,6 +50,7 @@ proforma	protein_ids
 PEC[UNIMOD:4]TIDEK/2	P1;P2
 PECTIDEK/2	P1
 PEK[UNIMOD:259]TIDEK/3	PRTC
+<15N>PEPTIDEK/2	P3
 ```
 
 Each `proforma` value includes the modification and charge to predict. The builder preserves both
@@ -44,6 +58,12 @@ in the library, so modified, unmodified, and heavy peptides can coexist. Protein
 by semicolons. To supply a decoy, add `decoy` and `decoy_group` columns; mark the decoy `true` and
 give it the same integer group ID and charge as its target. A group contains one target and at most
 one decoy, so targets may be unpaired. Targets without a group ID get unique numeric IDs.
+
+A peptide may open with ProForma 2 global isotope labels: `<13C>`, `<15N>`, `<18O>` and `<D>`, alone
+or together (`<13C><15N>PEPTIDEK`). A label makes every atom of its element heavy, modification atoms
+of unspecified isotope included, and shifts the precursor and fragment m/z; the model predicts the
+unlabelled peptide. `<D>` labels every hydrogen, exchangeable ones too, although those back-exchange
+with the solvent in practice.
 
 ```bash
 cargo run --manifest-path rust/Cargo.toml --release -p msspeculator-cli -- \

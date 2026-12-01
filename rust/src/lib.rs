@@ -155,6 +155,14 @@ impl Peptide {
     }
     // Defensive pickle support (not required by current code paths).
     fn __reduce__(slf: PyRef<'_, Self>, py: Python<'_>) -> PyResult<ReduceState> {
+        // The (sequence, mods) constructor has no labels; pickling a labelled peptide through it
+        // would unpickle a different molecule.
+        if !slf.inner.labels.is_natural() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "cannot pickle {}: global isotope labels are not part of the pickled state",
+                slf.inner.modified_sequence()
+            )));
+        }
         let cls = py.get_type_bound::<Peptide>().into_py(py);
         let mods = mods_to_py(&slf.inner.mods, py);
         Ok((cls, (slf.inner.sequence.clone(), mods)))

@@ -83,7 +83,16 @@ struct ModifiedPeptide<'a>(&'a Peptide);
 
 impl std::fmt::Display for ModifiedPeptide<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Peptide { sequence, mods, .. } = self.0;
+        let Peptide {
+            sequence,
+            mods,
+            labels,
+        } = self.0;
+        // DIA-NN has no spelling for a global isotope label. The ProForma prefix keeps a labelled
+        // peptidoform distinct from its natural twin, whose m/z it does not share.
+        for label in labels.iter() {
+            f.write_str(label.render())?;
+        }
         for (site, spec) in mods {
             if *site == Site::NTerm {
                 write!(f, "{}", Annotation(spec))?;

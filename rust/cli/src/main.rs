@@ -170,7 +170,8 @@ impl ContextArgs {
 struct PredictArgs {
     #[command(flatten)]
     artifact: ArtifactArgs,
-    /// Peptide in the supported ProForma subset, for example `PEPC[UNIMOD:4]IDER`.
+    /// Peptide in the supported ProForma subset, for example `PEPC[UNIMOD:4]IDER`, optionally
+    /// with global isotope labels (`<13C>`, `<15N>`, `<18O>`, `<D>`): `<15N>PEPTIDEK`.
     #[arg(long)]
     peptide: String,
     /// Precursor charge.
@@ -242,16 +243,31 @@ struct LibraryArgs {
         conflicts_with = "peptides"
     )]
     max_precursor_mz: Option<f64>,
-    /// Fixed modification rule. Repeat to add rules; defaults to `C[UNIMOD:4]`.
-    #[arg(long, value_name = "TARGETS[MOD]", action = clap::ArgAction::Append, conflicts_with = "peptides")]
+    /// Fixed modification rule, `C[UNIMOD:4]`, or global isotope label, `<15N>`. Repeatable.
+    ///
+    /// A site rule is `TARGETS[MOD]` (`C[UNIMOD:4]`, `STY[UNIMOD:21]`), `[MOD]-` for the peptide
+    /// N-terminus or `-[MOD]` for the C-terminus; MOD is `UNIMOD:N`, `Formula:...` or a signed
+    /// mass delta. A global label rule has no target and labels every peptide: `<13C>`, `<15N>`,
+    /// `<18O>`, `<D>`, or several together (`<13C><15N>`). Defaults to `C[UNIMOD:4]`; giving
+    /// any `--fixed-mod` replaces the default, so keep it with `--fixed-mod 'C[UNIMOD:4]'
+    /// --fixed-mod '<15N>'`.
+    #[arg(long, value_name = "RULE", action = clap::ArgAction::Append, conflicts_with = "peptides")]
     fixed_mod: Vec<String>,
     /// Disable the default fixed `C[UNIMOD:4]` rule.
     #[arg(long, conflicts_with_all = ["fixed_mod", "peptides"])]
     no_fixed_mods: bool,
-    /// Variable modification rule. Repeat to add rules; defaults to `M[UNIMOD:35]`.
-    #[arg(long, value_name = "TARGETS[MOD]", action = clap::ArgAction::Append, conflicts_with = "peptides")]
+    /// Variable modification rule, `M[UNIMOD:35]`, or global isotope label, `<15N>`. Repeatable.
+    ///
+    /// Same rule syntax as `--fixed-mod`. A variable global label emits every peptide both
+    /// unlabelled and labelled, e.g. `--variable-mod '<15N>'`; labels: `<13C>`, `<15N>`,
+    /// `<18O>`, `<D>`, or several applied together (`<13C><15N>`). A label does not count toward
+    /// `--max-variable-mods`: it is one on/off choice per peptide, and it combines with every
+    /// variable site form. Defaults to `M[UNIMOD:35]`; giving any `--variable-mod` replaces the
+    /// default, so keep it with `--variable-mod 'M[UNIMOD:35]' --variable-mod '<15N>'`.
+    #[arg(long, value_name = "RULE", action = clap::ArgAction::Append, conflicts_with = "peptides")]
     variable_mod: Vec<String>,
-    /// Maximum total number of variable modification placements per peptide.
+    /// Maximum total number of variable modification placements per peptide. Variable global
+    /// labels do not count toward it.
     #[arg(long, default_value_t = 1, conflicts_with = "peptides")]
     max_variable_mods: usize,
     #[command(flatten)]
@@ -747,5 +763,45 @@ mod tests {
         // report an unknown setup, sending the user looking for the wrong mistake.
         assert!("Lumos::FTMS::HCD".parse::<MsContextArg>().is_err());
         assert!("".parse::<MsContextArg>().is_err());
+    }
+
+    /// `predict` takes a ProForma global isotope label the way it takes any peptide.
+    #[test]
+    fn predict_accepts_a_globally_labelled_peptide() {
+        let parsed = Cli::try_parse_from([
+            "msspeculator-cli",
+            "predict",
+            "--peptide",
+            "<15N>PEPTIDEK",
+            "--charge",
+            "2",
+        ])
+        .unwrap();
+        let Command::Predict(args) = parsed.command else {
+            panic!("expected predict command");
+        };
+        run_predict(args).unwrap();
+    }
+
+    /// The global-label form is discoverable from `library --help`, not only from the README.
+    #[test]
+    fn library_help_shows_global_label_rules() {
+        use clap::CommandFactory;
+        let mut command = Cli::command();
+        let library = command
+            .find_subcommand_mut("library")
+            .expect("library subcommand");
+        let help = library.render_long_help().to_string();
+        for expected in [
+            "--variable-mod '<15N>'",
+            "`<13C>`, `<15N>`, `<18O>`, `<D>`",
+            "does not count toward `--max-variable-mods`",
+            "Variable global labels do not count toward it",
+        ] {
+            assert!(
+                help.contains(expected),
+                "{expected:?} missing from:\n{help}"
+            );
+        }
     }
 }

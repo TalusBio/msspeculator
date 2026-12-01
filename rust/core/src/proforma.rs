@@ -1,8 +1,10 @@
 //! Deliberately limited, ProForma-compatible modification grammar.
 //!
 //! Public input accepts only UNIMOD accessions, signed Dalton deltas, and `Formula:` elemental
-//! formulas. Historical names remain an internal serialization detail; accepting them here
-//! would make the public syntax depend on a mutable title/alias table.
+//! formulas, and a peptide may open with ProForma 2 global isotope labels (`<13C>`, `<15N>`,
+//! `<18O>`, `<D>`), which change its masses and nothing the model sees. Historical names remain an
+//! internal serialization detail; accepting them here would make the public syntax depend on a
+//! mutable title/alias table.
 
 use std::collections::BTreeSet;
 
@@ -12,7 +14,9 @@ use pest::Parser;
 use pest_derive::Parser;
 
 use crate::composition::AtomicComposition;
-use crate::peptide::{EncodingRoute, ModSpec, Peptide, Site};
+use crate::peptide::{
+    EncodingRoute, IsotopeLabel, IsotopeLabels, LabelInsert, ModSpec, Peptide, Site,
+};
 
 #[derive(Parser)]
 #[grammar = "proforma.pest"]
@@ -184,8 +188,13 @@ pub fn parse_peptide(input: &str) -> Result<Peptide> {
     let peptide = parsed.next().expect("successful peptide parse is empty");
     let mut sequence = String::new();
     let mut mods = Vec::new();
+    let mut labels = IsotopeLabels::NATURAL;
     for part in peptide.into_inner() {
         match part.as_rule() {
+            Rule::global_label => {
+                insert_global_label(&mut labels, part)
+                    .with_context(|| format!("invalid modified peptide {input:?}"))?;
+            }
             Rule::n_term => {
                 let modification = part.into_inner().next().expect("empty N-terminal rule");
                 mods.push((Site::NTerm, parse_modification(modification)?));
@@ -207,7 +216,15 @@ pub fn parse_peptide(input: &str) -> Result<Peptide> {
             _ => unreachable!("grammar returned unsupported peptide part"),
         }
     }
-    Ok(Peptide::new(sequence, mods))
+    let peptide = Peptide::new(sequence, mods).with_labels(labels);
+    // Refused here, at the boundary, rather than at first mass: a label over a modification
+    // whose atoms cannot be counted has no correct mass to defer to.
+    for label in labels.iter() {
+        peptide
+            .label_counts(label)
+            .with_context(|| format!("invalid modified peptide {input:?}"))?;
+    }
+    Ok(peptide)
 }
 
 /// Parse a PROSPECT modified sequence, tolerating the one way PROSPECT departs from ProForma.
@@ -247,6 +264,75 @@ fn insert_missing_nterm_separator(input: &str) -> String {
     format!("{}-{}", &input[..=close], rest)
 }
 
+/// Add one `<...>` global label to `labels`.
+///
+/// Every body other than the four supported isotopes is refused by name, never ignored: ignoring
+/// it would emit masses for a molecule other than the one written.
+fn insert_global_label(labels: &mut IsotopeLabels, pair: Pair<'_, Rule>) -> Result<()> {
+    assert_eq!(pair.as_rule(), Rule::global_label);
+    let body = pair
+        .into_inner()
+        .next()
+        .expect("empty global label")
+        .as_str();
+    let label = IsotopeLabel::from_proforma(body).with_context(|| {
+        format!(
+            "unsupported global label <{body}>; the supported global isotope labels are <13C>, \
+             <15N>, <18O> and <D>"
+        )
+    })?;
+    match labels.insert(label) {
+        LabelInsert::Added => Ok(()),
+        LabelInsert::AlreadyPresent => bail!("global label <{body}> repeated"),
+    }
+}
+
+/// A rule for building a library from a digest: a site modification, or global isotope labels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LibraryRule {
+    /// `C[UNIMOD:4]`, `[UNIMOD:1]-`: a modification placed on matching sites.
+    Site(ModificationRule),
+    /// `<15N>`, `<13C><15N>`: labels applied to the whole peptidoform, together.
+    Labels(IsotopeLabels),
+}
+
+/// Parse a library rule: anything [`parse_modification_rule`] takes, or a run of global labels
+/// with no target (`<15N>`, `<13C><15N>`), which apply to every atom of the peptide.
+///
+/// # Errors
+///
+/// On syntax errors, unsupported or repeated labels, and anything
+/// [`parse_modification_rule`] refuses.
+pub fn parse_library_rule(input: &str) -> Result<LibraryRule> {
+    let mut parsed = ProFormaParser::parse(Rule::library_rule, input)
+        .map_err(|err| anyhow::anyhow!("invalid modification rule {input:?}: {err}"))?;
+    let outer = parsed
+        .next()
+        .expect("successful library rule parse is empty");
+    let rule = outer.into_inner().next().expect("library rule is empty");
+    match rule.as_rule() {
+        Rule::global_label_rule => {
+            let mut labels = IsotopeLabels::NATURAL;
+            for label in rule.into_inner() {
+                insert_global_label(&mut labels, label)
+                    .with_context(|| format!("invalid modification rule {input:?}"))?;
+            }
+            assert!(!labels.is_natural());
+            Ok(LibraryRule::Labels(labels))
+        }
+        Rule::n_term_rule | Rule::c_term_rule | Rule::residue_rule => {
+            Ok(LibraryRule::Site(site_rule(rule)?))
+        }
+        _ => unreachable!("grammar returned unsupported library rule"),
+    }
+}
+
+/// Parse a site modification rule: `STY[UNIMOD:21]`, `[UNIMOD:1]-`, `-[UNIMOD:2]`.
+///
+/// # Errors
+///
+/// On syntax errors and unknown modifications. A global label is not a site rule; see
+/// [`parse_library_rule`].
 pub fn parse_modification_rule(input: &str) -> Result<ModificationRule> {
     let mut parsed = ProFormaParser::parse(Rule::modification_rule, input)
         .map_err(|err| anyhow::anyhow!("invalid modification rule {input:?}: {err}"))?;
@@ -257,6 +343,10 @@ pub fn parse_modification_rule(input: &str) -> Result<ModificationRule> {
         .into_inner()
         .next()
         .expect("modification rule is empty");
+    site_rule(rule)
+}
+
+fn site_rule(rule: Pair<'_, Rule>) -> Result<ModificationRule> {
     let (target, modification) = match rule.as_rule() {
         Rule::n_term_rule => (
             ModificationTarget::PeptideNTerm,
@@ -382,5 +472,22 @@ mod tests {
         assert!(parse_modification_rule("M[Oxidation]").is_err());
         assert!(parse_modification_rule("M[Formula:C0H2]").is_err());
         assert!(parse_peptide("[UNIMOD:737]PEPTIDE").is_err());
+    }
+
+    #[test]
+    fn a_library_rule_is_a_site_rule_or_a_set_of_global_labels() {
+        assert_eq!(
+            parse_library_rule("C[UNIMOD:4]").unwrap(),
+            LibraryRule::Site(parse_modification_rule("C[UNIMOD:4]").unwrap())
+        );
+        let LibraryRule::Labels(labels) = parse_library_rule("<15N><13C>").unwrap() else {
+            panic!("expected labels");
+        };
+        assert_eq!(labels.render(), "<13C><15N>");
+        for input in ["<2H>", "<15N><15N>", "<15N>C[UNIMOD:4]", "<>", "<15N>-"] {
+            assert!(parse_library_rule(input).is_err(), "{input} parsed");
+        }
+        // The site-rule entry point, which the Python binding uses, takes no labels.
+        assert!(parse_modification_rule("<15N>").is_err());
     }
 }

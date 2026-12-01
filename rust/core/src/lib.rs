@@ -438,4 +438,27 @@ mod tests {
             .unwrap()
             .is_empty());
     }
+
+    /// A global isotope label moves every m/z and nothing the model predicts: retention,
+    /// collision cross section and fragment intensities are the natural twin's.
+    #[test]
+    fn a_labelled_peptide_is_predicted_as_its_natural_twin_at_shifted_mz() {
+        let artifact = load_source(ModelSource::Builtin(BuiltinModel::SmallV0))
+            .unwrap()
+            .artifact;
+        let labelled = predict(&artifact, "<15N>PEPTIDEK", 2, None, None, 0.0).unwrap();
+        let natural = predict(&artifact, "PEPTIDEK", 2, None, None, 0.0).unwrap();
+        assert_eq!(labelled.peptide, "<15N>PEPTIDEK");
+        assert_eq!(labelled.rt, natural.rt);
+        assert_eq!(labelled.ccs, natural.ccs);
+        assert_eq!(labelled.fragments.rel, natural.fragments.rel);
+        assert_eq!(labelled.fragments.ion, natural.fragments.ion);
+        assert_eq!(labelled.fragments.ord, natural.fragments.ord);
+        let nitrogen = peptide::IsotopeLabel::Nitrogen15.shift_da();
+        let precursor_shift = labelled.precursor_mz - natural.precursor_mz;
+        assert!((precursor_shift - 9.0 * nitrogen / 2.0).abs() < 1e-9);
+        for (heavy, light) in labelled.fragments.mz.iter().zip(&natural.fragments.mz) {
+            assert!(heavy > light, "{heavy} <= {light}");
+        }
+    }
 }
