@@ -358,10 +358,12 @@ pub(crate) fn pseudo_reverse_peptide(peptide: &Peptide) -> Peptide {
     // The same reversal `SpectrumRow.stripped` reports and the collision check asks about, rather
     // than a second implementation of the rule: a divergence between them would emit a library
     // whose stripped column disagreed with its modified-peptide column, silently.
+    // A decoy is the same molecule rearranged, so it keeps its target's global isotope labels.
     Peptide::new(
         Residues::pseudo_reversed(&peptide.sequence).to_string(),
         mods,
     )
+    .with_labels(peptide.labels)
 }
 
 /// The charges at which this peptidoform is a precursor the range keeps, in request order.

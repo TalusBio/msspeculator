@@ -1,8 +1,10 @@
 //! Deliberately limited, ProForma-compatible modification grammar.
 //!
 //! Public input accepts only UNIMOD accessions, signed Dalton deltas, and `Formula:` elemental
-//! formulas. Historical names remain an internal serialization detail; accepting them here
-//! would make the public syntax depend on a mutable title/alias table.
+//! formulas, and a peptide may open with ProForma 2 global isotope labels (`<13C>`, `<15N>`,
+//! `<18O>`, `<D>`), which change its masses and nothing the model sees. Historical names remain an
+//! internal serialization detail; accepting them here would make the public syntax depend on a
+//! mutable title/alias table.
 
 use std::collections::BTreeSet;
 
@@ -12,7 +14,9 @@ use pest::Parser;
 use pest_derive::Parser;
 
 use crate::composition::AtomicComposition;
-use crate::peptide::{EncodingRoute, ModSpec, Peptide, Site};
+use crate::peptide::{
+    EncodingRoute, IsotopeLabel, IsotopeLabels, LabelInsert, ModSpec, Peptide, Site,
+};
 
 #[derive(Parser)]
 #[grammar = "proforma.pest"]
@@ -184,8 +188,28 @@ pub fn parse_peptide(input: &str) -> Result<Peptide> {
     let peptide = parsed.next().expect("successful peptide parse is empty");
     let mut sequence = String::new();
     let mut mods = Vec::new();
+    let mut labels = IsotopeLabels::NATURAL;
     for part in peptide.into_inner() {
         match part.as_rule() {
+            Rule::global_label => {
+                let body = part
+                    .into_inner()
+                    .next()
+                    .expect("empty global label")
+                    .as_str();
+                let label = IsotopeLabel::from_proforma(body).with_context(|| {
+                    format!(
+                        "invalid modified peptide {input:?}: unsupported global label <{body}>; \
+                         the supported global isotope labels are <13C>, <15N>, <18O> and <D>"
+                    )
+                })?;
+                match labels.insert(label) {
+                    LabelInsert::Added => {}
+                    LabelInsert::AlreadyPresent => {
+                        bail!("invalid modified peptide {input:?}: global label <{body}> repeated")
+                    }
+                }
+            }
             Rule::n_term => {
                 let modification = part.into_inner().next().expect("empty N-terminal rule");
                 mods.push((Site::NTerm, parse_modification(modification)?));
@@ -207,7 +231,15 @@ pub fn parse_peptide(input: &str) -> Result<Peptide> {
             _ => unreachable!("grammar returned unsupported peptide part"),
         }
     }
-    Ok(Peptide::new(sequence, mods))
+    let peptide = Peptide::new(sequence, mods).with_labels(labels);
+    // Refused here, at the boundary, rather than at first mass: a label over a modification
+    // whose atoms cannot be counted has no correct mass to defer to.
+    for label in labels.iter() {
+        peptide
+            .label_counts(label)
+            .with_context(|| format!("invalid modified peptide {input:?}"))?;
+    }
+    Ok(peptide)
 }
 
 /// Parse a PROSPECT modified sequence, tolerating the one way PROSPECT departs from ProForma.

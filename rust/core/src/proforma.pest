@@ -1,4 +1,8 @@
-peptide = { SOI ~ n_term? ~ residue+ ~ c_term? ~ EOI }
+peptide = { SOI ~ global_label* ~ n_term? ~ residue+ ~ c_term? ~ EOI }
+// ProForma 2 global modification, `<15N>`. The body is captured whole and checked in Rust, so an
+// unsupported label (`<13C>`, `<[UNIMOD:4]@C>`) is refused by name instead of as a syntax error.
+global_label = { "<" ~ global_label_body ~ ">" }
+global_label_body = @{ (!(">" | "<") ~ ANY)+ }
 n_term = { modification ~ "-" }
 c_term = { "-" ~ modification }
 residue = { amino_acid ~ modification* }

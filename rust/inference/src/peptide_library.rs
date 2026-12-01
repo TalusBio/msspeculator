@@ -238,7 +238,8 @@ fn reorder_peptide(peptide: &Peptide, order: &[usize]) -> Peptide {
             (moved, spec.clone())
         })
         .collect();
-    Peptide::new(sequence, mods)
+    // A decoy is the same molecule rearranged, so it keeps its target's global isotope labels.
+    Peptide::new(sequence, mods).with_labels(peptide.labels)
 }
 
 fn add_decoys(rows: &mut Vec<Row>, method: DecoyMethod, seed: u64) -> usize {
@@ -528,6 +529,21 @@ mod tests {
         assert_eq!(
             reverse_interior(&modified, 3).modified_sequence(),
             "PEC[UNIMOD:4]ITDEK"
+        );
+
+        // A decoy keeps its target's global isotope labels, and so its mass.
+        let labelled = Peptide::parse("<15N>PEC[UNIMOD:4]TIDEK").unwrap();
+        for decoy in [
+            reverse_interior(&labelled, 1),
+            shuffle_peptide(&labelled, 7),
+        ] {
+            assert_eq!(decoy.labels, labelled.labels);
+            let shift = decoy.mono_mass().unwrap() - labelled.mono_mass().unwrap();
+            assert!(shift.abs() < 1e-9, "{shift}");
+        }
+        assert_eq!(
+            crate::library::pseudo_reverse_peptide(&labelled).modified_sequence(),
+            "<15N>PEDITC[UNIMOD:4]EK"
         );
     }
 

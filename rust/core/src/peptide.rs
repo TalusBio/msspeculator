@@ -148,6 +148,37 @@ impl ModSpec {
         }
     }
 
+    /// Atoms of `element` with unspecified isotope in this modification's composition: the
+    /// atoms a global label on that element (`<15N>` on `N`) makes heavy.
+    ///
+    /// Only the bare symbol counts. An isotope the composition names explicitly (`15N` in TMT,
+    /// `[14N]` in a formula) keeps the isotope it was written with, so a label cannot move it
+    /// twice or overrule it.
+    ///
+    /// # Errors
+    ///
+    /// For a mass-only delta, which has no composition to count, and for an unknown accession.
+    pub fn element_count(&self, element: &str) -> anyhow::Result<i32> {
+        let composition = match self {
+            ModSpec::Unimod { accession, .. } => {
+                &crate::unimod::by_accession(*accession)
+                    .ok_or_else(|| anyhow::anyhow!("unknown UNIMOD accession {accession}"))?
+                    .comp
+            }
+            ModSpec::Formula { composition, .. } => composition,
+            ModSpec::MassOnly(mass) => anyhow::bail!(
+                "mass delta [{mass:+}] has no elemental composition, so a global isotope label \
+                 cannot count its {element} atoms; write it as a UNIMOD accession or a Formula"
+            ),
+        };
+        Ok(composition
+            .counts
+            .iter()
+            .filter(|(symbol, _)| symbol == element)
+            .map(|(_, count)| count)
+            .sum())
+    }
+
     /// Composition input for the model, or `None` when this modification explicitly routes
     /// through the scalar mass encoder.
     pub fn element_comp(&self) -> anyhow::Result<Option<[i8; crate::composition::N_ELEMENTS]>> {
@@ -193,16 +224,191 @@ impl ModSpec {
     }
 }
 
+/// One ProForma 2 global isotope label (`<15N>PEPTIDEK`): every atom of one element in the
+/// peptidoform, modifications and termini included, is the heavy isotope.
+///
+/// A label changes masses only, never fragmentation. The model input is the unlabelled
+/// peptidoform's: labels never reach `tokenize`, so a labelled peptide encodes exactly as its
+/// natural twin does.
+///
+/// `<D>` is applied literally, as the specification defines it: every hydrogen is 2H, labile
+/// ones included. In solution the exchangeable hydrogens (amide, amine, hydroxyl, carboxyl)
+/// back-exchange with the solvent; that is not modelled here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IsotopeLabel {
+    /// `<13C>`: every carbon is 13C.
+    Carbon13,
+    /// `<15N>`: every nitrogen is 15N.
+    Nitrogen15,
+    /// `<18O>`: every oxygen is 18O.
+    Oxygen18,
+    /// `<D>`: every hydrogen is 2H.
+    Deuterium,
+}
+
+impl IsotopeLabel {
+    /// Every label, in the order a modified sequence writes them.
+    pub const ALL: [IsotopeLabel; 4] = [
+        IsotopeLabel::Carbon13,
+        IsotopeLabel::Nitrogen15,
+        IsotopeLabel::Oxygen18,
+        IsotopeLabel::Deuterium,
+    ];
+
+    /// The label a ProForma global isotope body names (`15N` in `<15N>`), or `None`.
+    pub fn from_proforma(body: &str) -> Option<Self> {
+        match body {
+            "13C" => Some(IsotopeLabel::Carbon13),
+            "15N" => Some(IsotopeLabel::Nitrogen15),
+            "18O" => Some(IsotopeLabel::Oxygen18),
+            "D" => Some(IsotopeLabel::Deuterium),
+            _ => None,
+        }
+    }
+
+    /// The ProForma spelling, angle brackets included.
+    pub fn render(self) -> &'static str {
+        match self {
+            IsotopeLabel::Carbon13 => "<13C>",
+            IsotopeLabel::Nitrogen15 => "<15N>",
+            IsotopeLabel::Oxygen18 => "<18O>",
+            IsotopeLabel::Deuterium => "<D>",
+        }
+    }
+
+    /// The element this label makes heavy, as compositions spell it.
+    pub fn element(self) -> &'static str {
+        match self {
+            IsotopeLabel::Carbon13 => "C",
+            IsotopeLabel::Nitrogen15 => "N",
+            IsotopeLabel::Oxygen18 => "O",
+            IsotopeLabel::Deuterium => "H",
+        }
+    }
+
+    fn heavy_nuclide(self) -> &'static str {
+        match self {
+            IsotopeLabel::Carbon13 => "13C",
+            IsotopeLabel::Nitrogen15 => "15N",
+            IsotopeLabel::Oxygen18 => "18O",
+            IsotopeLabel::Deuterium => "2H",
+        }
+    }
+
+    /// Mass gained per labelled atom (heavy minus light), from the vendored nuclide table.
+    pub fn shift_da(self) -> f64 {
+        let masses = crate::unimod::nuclide_masses();
+        let heavy = masses
+            .get(self.heavy_nuclide())
+            .expect("nuclide table lacks a label's heavy isotope");
+        let light = masses
+            .get(self.element())
+            .expect("nuclide table lacks a label's element");
+        let shift = heavy - light;
+        assert!(shift > 0.9, "{self:?} shift {shift}");
+        assert!(shift < 2.1, "{self:?} shift {shift}");
+        shift
+    }
+
+    /// Atoms of this element in the terminal water (`H-` and `-OH`) that residue masses leave
+    /// out, as (N-terminal, C-terminal).
+    fn terminal_counts(self) -> (i32, i32) {
+        match self {
+            IsotopeLabel::Carbon13 | IsotopeLabel::Nitrogen15 => (0, 0),
+            IsotopeLabel::Oxygen18 => (0, 1),
+            IsotopeLabel::Deuterium => (1, 1),
+        }
+    }
+
+    fn bit(self) -> u8 {
+        match self {
+            IsotopeLabel::Carbon13 => 1,
+            IsotopeLabel::Nitrogen15 => 2,
+            IsotopeLabel::Oxygen18 => 4,
+            IsotopeLabel::Deuterium => 8,
+        }
+    }
+}
+
+/// The set of global isotope labels on a peptidoform; empty means natural abundance.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IsotopeLabels {
+    mask: u8,
+}
+
+/// Whether [`IsotopeLabels::insert`] added a label or found it already there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabelInsert {
+    Added,
+    AlreadyPresent,
+}
+
+impl IsotopeLabels {
+    pub const NATURAL: IsotopeLabels = IsotopeLabels { mask: 0 };
+
+    pub fn insert(&mut self, label: IsotopeLabel) -> LabelInsert {
+        if self.contains(label) {
+            LabelInsert::AlreadyPresent
+        } else {
+            self.mask |= label.bit();
+            assert!(self.contains(label));
+            LabelInsert::Added
+        }
+    }
+
+    pub fn contains(self, label: IsotopeLabel) -> bool {
+        self.mask & label.bit() != 0
+    }
+
+    pub fn is_natural(self) -> bool {
+        self.mask == 0
+    }
+
+    /// The labels present, in [`IsotopeLabel::ALL`] order.
+    pub fn iter(self) -> impl Iterator<Item = IsotopeLabel> {
+        IsotopeLabel::ALL
+            .into_iter()
+            .filter(move |label| self.contains(*label))
+    }
+
+    /// The ProForma prefix, `<13C><15N>`; empty for natural abundance.
+    pub fn render(self) -> String {
+        self.iter().map(IsotopeLabel::render).collect()
+    }
+}
+
+impl FromIterator<IsotopeLabel> for IsotopeLabels {
+    fn from_iter<I: IntoIterator<Item = IsotopeLabel>>(labels: I) -> Self {
+        let mut set = IsotopeLabels::NATURAL;
+        for label in labels {
+            set.insert(label);
+        }
+        set
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Peptide {
     pub sequence: String,
     pub mods: Vec<(Site, ModSpec)>, // normalized: sorted for canonical eq/hash
+    /// Global isotope labels; part of identity, since they change every mass.
+    pub labels: IsotopeLabels,
 }
 
 impl Peptide {
     pub fn new(sequence: String, mut mods: Vec<(Site, ModSpec)>) -> Self {
         mods.sort();
-        Self { sequence, mods }
+        Self {
+            sequence,
+            mods,
+            labels: IsotopeLabels::NATURAL,
+        }
+    }
+
+    /// The same peptidoform under these global isotope labels.
+    #[must_use]
+    pub fn with_labels(self, labels: IsotopeLabels) -> Self {
+        Self { labels, ..self }
     }
 
     pub fn length(&self) -> usize {
@@ -257,22 +463,85 @@ impl Peptide {
         if rm.is_empty() {
             anyhow::bail!("empty peptide has no residue masses");
         }
-        let last = rm.len() - 1;
         for (site, spec) in &self.mods {
-            let d = spec.delta_mass()?;
-            let idx = match site {
-                Site::NTerm => 0,
-                Site::CTerm => last,
-                Site::Residue(i) => {
-                    if *i > last {
-                        anyhow::bail!("mod site {i} out of range for length {}", rm.len());
-                    }
-                    *i
-                }
-            };
-            rm[idx] += d;
+            rm[self.site_residue(*site)?] += spec.delta_mass()?;
+        }
+        for label in self.labels.iter() {
+            let shift = label.shift_da();
+            let counts = self.label_counts(label)?;
+            assert_eq!(counts.len(), rm.len());
+            for (mass, count) in rm.iter_mut().zip(counts) {
+                *mass += f64::from(count) * shift;
+            }
         }
         Ok(rm)
+    }
+
+    /// Atoms per residue that `label` makes heavy, each modification's folded onto the residue
+    /// its mass folds onto (see [`Peptide::residue_masses`]).
+    ///
+    /// Per residue rather than one total because fragments split the peptide: a b ion carries
+    /// the atoms of its residues and of the N-terminal modification, a y ion those of its
+    /// residues and the C-terminal one. The terminal water folds the same way: its N-terminal
+    /// hydrogen onto the first residue, which every b ion holds, and its C-terminal hydroxyl onto
+    /// the last, which every y ion holds. Charge protons come from the solvent, not the labelled
+    /// molecule, and stay light. With every labelled atom on a residue, the residue masses carry
+    /// the whole shift into the precursor and every b and y ion. The model emits no neutral
+    /// losses; one added later must subtract its lost atoms at their labelled mass.
+    ///
+    /// # Errors
+    ///
+    /// On an unsupported residue, a modification without a composition, or a residue whose
+    /// modifications would take its atom count below zero.
+    pub fn label_counts(&self, label: IsotopeLabel) -> anyhow::Result<Vec<i32>> {
+        let element = crate::composition::ELEMENTS
+            .iter()
+            .position(|symbol| *symbol == label.element())
+            .expect("every label's element is in the model basis");
+        let mut counts = Vec::with_capacity(self.sequence.len());
+        for aa in self.sequence.bytes() {
+            let composition = chem::residue_element_comp(aa)
+                .ok_or_else(|| anyhow::anyhow!("unsupported residue {:?}", aa as char))?;
+            counts.push(i32::from(composition[element]));
+        }
+        if counts.is_empty() {
+            anyhow::bail!("empty peptide has no residues to label");
+        }
+        let (n_term, c_term) = label.terminal_counts();
+        counts[0] += n_term;
+        let last = counts.len() - 1;
+        counts[last] += c_term;
+        for (site, spec) in &self.mods {
+            counts[self.site_residue(*site)?] += spec.element_count(label.element())?;
+        }
+        if let Some(index) = counts.iter().position(|count| *count < 0) {
+            anyhow::bail!(
+                "residue {index} of {} has {} {} atoms after its modifications",
+                self.modified_sequence(),
+                counts[index],
+                label.element()
+            );
+        }
+        Ok(counts)
+    }
+
+    /// The residue a site's mass folds onto: terminal modifications onto the boundary residues.
+    fn site_residue(&self, site: Site) -> anyhow::Result<usize> {
+        let length = self.sequence.len();
+        if length == 0 {
+            anyhow::bail!("empty peptide has no residues");
+        }
+        match site {
+            Site::NTerm => Ok(0),
+            Site::CTerm => Ok(length - 1),
+            Site::Residue(index) => {
+                if index < length {
+                    Ok(index)
+                } else {
+                    anyhow::bail!("mod site {index} out of range for length {length}")
+                }
+            }
+        }
     }
 
     pub fn mono_mass(&self) -> anyhow::Result<f64> {
@@ -285,7 +554,7 @@ impl Peptide {
 
     /// Public rendering is ProForma-shaped and makes terminal placement unambiguous.
     pub fn modified_sequence(&self) -> String {
-        let mut out = String::new();
+        let mut out = self.labels.render();
         for (site, spec) in &self.mods {
             if *site == Site::NTerm {
                 out.push('[');
@@ -600,5 +869,174 @@ mod tests {
             ],
         );
         assert_eq!(a, b);
+    }
+
+    /// Shifts a peptidoform's labels add over its natural twin: neutral mass, then b2, y1 and
+    /// y3 at charge 1, each in Da.
+    fn label_shifts(labelled: &str) -> [f64; 4] {
+        let heavy = Peptide::parse(labelled).unwrap();
+        let light = heavy.clone().with_labels(IsotopeLabels::NATURAL);
+        let heavy_masses = heavy.residue_masses().unwrap();
+        let light_masses = light.residue_masses().unwrap();
+        let fragment = |masses: &[f64], ion: &str, ordinal: usize| {
+            chem::fragment_mz(masses, ion, ordinal, 1).unwrap()
+        };
+        let shifts = [
+            heavy.mono_mass().unwrap() - light.mono_mass().unwrap(),
+            fragment(&heavy_masses, "b", 2) - fragment(&light_masses, "b", 2),
+            fragment(&heavy_masses, "y", 1) - fragment(&light_masses, "y", 1),
+            fragment(&heavy_masses, "y", 3) - fragment(&light_masses, "y", 3),
+        ];
+        // The charge-2 precursor moves by half the neutral shift; protons stay light.
+        let mz_shift = heavy.precursor_mz(2).unwrap() - light.precursor_mz(2).unwrap();
+        assert!((mz_shift - shifts[0] / 2.0).abs() < 1e-9);
+        shifts
+    }
+
+    fn assert_shifts(labelled: &str, expected: [f64; 4]) {
+        let actual = label_shifts(labelled);
+        for (which, (a, e)) in ["precursor", "b2", "y1", "y3"]
+            .iter()
+            .zip(actual.iter().zip(expected))
+        {
+            assert!((a - e).abs() < 1e-9, "{labelled} {which}: {a} vs {e}");
+        }
+    }
+
+    /// Atom counts, by hand, for PEPTIDEK (C40 H65 N9 O16) and three of its fragments:
+    /// b2 = PE + the N-terminal H (C10 H15 N2 O4), y1 = K + the C-terminal OH (C6 H13 N2 O2),
+    /// y3 = DEK + OH (C15 H25 N4 O8). Each label shifts each ion by its count times the shift.
+    #[test]
+    fn each_global_label_shifts_precursor_and_fragments_by_its_element_count() {
+        let counts = |label: IsotopeLabel, precursor: f64, b2: f64, y1: f64, y3: f64| {
+            let shift = label.shift_da();
+            [precursor * shift, b2 * shift, y1 * shift, y3 * shift]
+        };
+        assert!((IsotopeLabel::Nitrogen15.shift_da() - 0.997_035).abs() < 1e-6);
+        assert_shifts(
+            "<13C>PEPTIDEK",
+            counts(IsotopeLabel::Carbon13, 40.0, 10.0, 6.0, 15.0),
+        );
+        assert_shifts(
+            "<15N>PEPTIDEK",
+            counts(IsotopeLabel::Nitrogen15, 9.0, 2.0, 2.0, 4.0),
+        );
+        assert_shifts(
+            "<18O>PEPTIDEK",
+            counts(IsotopeLabel::Oxygen18, 16.0, 4.0, 2.0, 8.0),
+        );
+        assert_shifts(
+            "<D>PEPTIDEK",
+            counts(IsotopeLabel::Deuterium, 65.0, 15.0, 13.0, 25.0),
+        );
+
+        let carbon = counts(IsotopeLabel::Carbon13, 40.0, 10.0, 6.0, 15.0);
+        let nitrogen = counts(IsotopeLabel::Nitrogen15, 9.0, 2.0, 2.0, 4.0);
+        let combined: Vec<f64> = carbon.iter().zip(nitrogen).map(|(c, n)| c + n).collect();
+        assert_shifts("<13C><15N>PEPTIDEK", combined.try_into().unwrap());
+    }
+
+    /// Modification atoms are labelled too, but only those of unspecified isotope: TMT6plex
+    /// (H20 C8 13C4 N 15N O2) adds 1 nitrogen and 8 carbons, not 2 and 12; GG (H6 C4 N2 O2) adds
+    /// 2 nitrogens. The N-terminal TMT is in every b ion, the GG on the last K in every y ion.
+    #[test]
+    fn global_labels_count_modification_atoms_of_unspecified_isotope() {
+        let nitrogen = IsotopeLabel::Nitrogen15.shift_da();
+        assert_shifts(
+            "<15N>[UNIMOD:737]-PEPTIDEK[UNIMOD:121]",
+            [
+                12.0 * nitrogen,
+                3.0 * nitrogen,
+                4.0 * nitrogen,
+                6.0 * nitrogen,
+            ],
+        );
+        let carbon = IsotopeLabel::Carbon13.shift_da();
+        assert_shifts(
+            "<13C>[UNIMOD:737]-PEPTIDEK[UNIMOD:121]",
+            [52.0 * carbon, 18.0 * carbon, 10.0 * carbon, 19.0 * carbon],
+        );
+        // An explicitly heavy formula atom stays as written; a bare one is labelled.
+        let explicit = label_shifts("<15N>PEPTIDEK[Formula:[15N]H]");
+        let bare = label_shifts("<15N>PEPTIDEK[Formula:NH]");
+        assert!((explicit[0] - 9.0 * nitrogen).abs() < 1e-9);
+        assert!((bare[0] - 10.0 * nitrogen).abs() < 1e-9);
+    }
+
+    #[test]
+    fn global_labels_parse_render_canonically_and_are_part_of_identity() {
+        let labelled = Peptide::parse("<15N><13C>PEPC[UNIMOD:4]TIDEK").unwrap();
+        assert_eq!(labelled.sequence, "PEPCTIDEK");
+        assert!(labelled.labels.contains(IsotopeLabel::Carbon13));
+        assert!(labelled.labels.contains(IsotopeLabel::Nitrogen15));
+        assert!(!labelled.labels.contains(IsotopeLabel::Oxygen18));
+        assert_eq!(
+            labelled.modified_sequence(),
+            "<13C><15N>PEPC[UNIMOD:4]TIDEK"
+        );
+        assert_eq!(
+            Peptide::parse(&labelled.modified_sequence()).unwrap(),
+            labelled
+        );
+        let natural = Peptide::parse("PEPC[UNIMOD:4]TIDEK").unwrap();
+        assert!(natural.labels.is_natural());
+        assert_ne!(labelled, natural);
+        assert_eq!(labelled.mods, natural.mods);
+
+        let with_nterm = Peptide::parse("<D>[UNIMOD:1]-PEPTIDEK").unwrap();
+        assert_eq!(with_nterm.modified_sequence(), "<D>[UNIMOD:1]-PEPTIDEK");
+        assert_eq!(with_nterm.mods[0].0, Site::NTerm);
+    }
+
+    #[test]
+    fn unsupported_or_malformed_global_labels_are_errors() {
+        for input in [
+            "<13N>PEPTIDEK",
+            "<2H>PEPTIDEK",
+            "<15n>PEPTIDEK",
+            "<[UNIMOD:4]@C>PEPCTIDEK",
+            "<>PEPTIDEK",
+            "<15N>",
+            "<15N><15N>PEPTIDEK",
+            "PEP<15N>TIDEK",
+            "PEPTIDEK<15N>",
+            "<15N PEPTIDEK",
+            // A mass-only delta has no composition, so its atoms cannot be counted.
+            "<15N>PEPT[+79.966331]IDEK",
+        ] {
+            assert!(Peptide::parse(input).is_err(), "{input} parsed");
+        }
+        let error = format!("{:#}", Peptide::parse("<13N>PEPTIDEK").unwrap_err());
+        assert!(error.contains("unsupported global label <13N>"), "{error}");
+        // The same delta is fine without a label: only labelling needs its composition.
+        assert!(Peptide::parse("PEPT[+79.966331]IDEK").is_ok());
+    }
+
+    /// The model sees the unlabelled peptidoform: tokens and every modification channel match
+    /// the natural twin's, while the residue masses do not.
+    #[test]
+    fn model_input_of_a_labelled_peptide_is_its_natural_twins() {
+        let labelled =
+            Peptide::parse("<13C><15N><18O><D>[UNIMOD:737]-PEPTIDEK[UNIMOD:121]").unwrap();
+        let natural = Peptide::parse("[UNIMOD:737]-PEPTIDEK[UNIMOD:121]").unwrap();
+        let length = natural.length();
+        let labelled_input =
+            crate::bucket::bucket_arrays(std::slice::from_ref(&labelled), &[2], length).unwrap();
+        let natural_input =
+            crate::bucket::bucket_arrays(std::slice::from_ref(&natural), &[2], length).unwrap();
+        assert_eq!(labelled_input.tokens, natural_input.tokens);
+        assert_eq!(labelled_input.mod_comp, natural_input.mod_comp);
+        assert_eq!(labelled_input.mod_mass, natural_input.mod_mass);
+        assert_eq!(labelled_input.mod_present, natural_input.mod_present);
+        assert_eq!(
+            labelled_input.mod_has_composition,
+            natural_input.mod_has_composition
+        );
+        assert_eq!(labelled_input.charge, natural_input.charge);
+        assert_ne!(labelled_input.residue_mass, natural_input.residue_mass);
+        assert_eq!(
+            labelled_input.residue_mass.row(0).to_vec(),
+            labelled.residue_masses().unwrap()
+        );
     }
 }

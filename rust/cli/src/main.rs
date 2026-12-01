@@ -748,4 +748,22 @@ mod tests {
         assert!("Lumos::FTMS::HCD".parse::<MsContextArg>().is_err());
         assert!("".parse::<MsContextArg>().is_err());
     }
+
+    /// `predict` takes a ProForma global isotope label the way it takes any peptide.
+    #[test]
+    fn predict_accepts_a_globally_labelled_peptide() {
+        let parsed = Cli::try_parse_from([
+            "msspeculator-cli",
+            "predict",
+            "--peptide",
+            "<15N>PEPTIDEK",
+            "--charge",
+            "2",
+        ])
+        .unwrap();
+        let Command::Predict(args) = parsed.command else {
+            panic!("expected predict command");
+        };
+        run_predict(args).unwrap();
+    }
 }

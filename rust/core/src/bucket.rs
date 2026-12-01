@@ -7,8 +7,8 @@
 
 use ndarray::{Array1, Array2, Array3};
 
-use crate::chem::{self, H2O, ION_TYPES, PROTON};
-use crate::peptide::{Peptide, Site};
+use crate::chem::{H2O, ION_TYPES, PROTON};
+use crate::peptide::Peptide;
 use crate::tokenize::{self, AA_OFFSET, CTERM_IDX, NTERM_IDX, PAD_IDX};
 
 pub struct BucketArrays {
@@ -25,8 +25,8 @@ pub struct BucketArrays {
 ///
 /// Tokens are wrapped with N/C-term ids -> shape `(B, length+2)`. `residue_mass` stays
 /// `(B, length)`: termini carry no mass and never enter m/z. The four mod channels come from
-/// `tokenize::mod_arrays`; `residue_mass` folds terminal mods into the boundary residue
-/// separately (N-term -> residue 0, C-term -> last), matching `Peptide::residue_masses`.
+/// `tokenize::mod_arrays`; `residue_mass` is `Peptide::residue_masses`: terminal mods
+/// folded onto the boundary residues, global isotope labels applied.
 pub fn bucket_arrays(
     peptides: &[Peptide],
     charges: &[i64],
@@ -39,29 +39,25 @@ pub fn bucket_arrays(
     let tok_len = length + extra;
     let mut tokens = Array2::<i64>::from_elem((b, tok_len), PAD_IDX);
     let mut residue_mass = Array2::<f64>::zeros((b, length));
-    let last = length.saturating_sub(1);
     for i in 0..b {
         let s = peptides[i].sequence.as_bytes();
+        if s.len() != length {
+            anyhow::bail!(
+                "peptide of length {} in a bucket of length {length}",
+                s.len()
+            );
+        }
         tokens[[i, 0]] = NTERM_IDX;
         tokens[[i, 1 + length]] = CTERM_IDX;
         for j in 0..length {
             tokens[[i, off + j]] = s[j] as i64 - AA_OFFSET;
-            residue_mass[[i, j]] = chem::residue_mass(s[j])
-                .ok_or_else(|| anyhow::anyhow!("unsupported residue {:?}", s[j] as char))?;
         }
-        for (site, spec) in &peptides[i].mods {
-            let d = spec.delta_mass()?;
-            let idx = match site {
-                Site::NTerm => 0,
-                Site::CTerm => last,
-                Site::Residue(j) => {
-                    if *j > last {
-                        anyhow::bail!("mod site {j} out of range for length {length}");
-                    }
-                    *j
-                }
-            };
-            residue_mass[[i, idx]] += d;
+        // The peptide's own residue masses, so a bucket cannot disagree with the single-peptide
+        // path about where a modification or a global isotope label puts its mass.
+        let masses = peptides[i].residue_masses()?;
+        assert_eq!(masses.len(), length);
+        for (j, mass) in masses.into_iter().enumerate() {
+            residue_mass[[i, j]] = mass;
         }
     }
     let ma = tokenize::mod_arrays(peptides, tok_len)?;
@@ -113,6 +109,8 @@ pub fn bucket_fragment_mz(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chem;
+    use crate::peptide::Site;
 
     #[test]
     fn bucket_fragment_mz_matches_scalar() {
