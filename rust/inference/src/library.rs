@@ -852,6 +852,18 @@ pub fn stream_library(
 /// Generate a library and write it to `opts.out`, picking the format from the path.
 pub fn write_library(opts: &LibraryOptions<'_>) -> Result<LibraryStats> {
     let (format, compressed) = output_spelling(opts.out);
+    // DIA-NN's modified-peptide spelling has no global isotope label, so a labelled library
+    // written as DIA-NN TSV would be read back unlabelled. Refused before the file is created.
+    if format == LibraryFormat::DiannTsv {
+        for rule in opts.stream.fixed_mods.iter().chain(opts.stream.variable_mods) {
+            if matches!(parse_library_rule(rule)?, LibraryRule::Labels(_)) {
+                bail!(
+                    "global label rule {rule:?} needs mzSpecLib output (.mzspeclib.txt or \
+                     .mzspeclib); DIA-NN TSV has no spelling for it"
+                );
+            }
+        }
+    }
     let out_path = opts.out.to_path_buf();
     let before_writing = opts.before_writing;
     // Passed as a thunk rather than a ready-made sink: creating the file truncates it, and every

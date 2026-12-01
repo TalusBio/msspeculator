@@ -153,7 +153,8 @@ impl ModSpec {
     ///
     /// Only the bare symbol counts. An isotope the composition names explicitly (`15N` in TMT,
     /// `[14N]` in a formula) keeps the isotope it was written with, so a label cannot move it
-    /// twice or overrule it.
+    /// twice or overrule it. An explicit light isotope with a negative count (`[12C-2]` in
+    /// `[13C2][12C-2]`) removes atoms of unspecified isotope from the residue, so it counts.
     ///
     /// # Errors
     ///
@@ -171,10 +172,17 @@ impl ModSpec {
                  cannot count its {element} atoms; write it as a UNIMOD accession or a Formula"
             ),
         };
+        let light = match element {
+            "C" => "12C",
+            "N" => "14N",
+            "O" => "16O",
+            "H" => "1H",
+            _ => "",
+        };
         Ok(composition
             .counts
             .iter()
-            .filter(|(symbol, _)| symbol == element)
+            .filter(|(symbol, count)| symbol == element || (symbol == light && *count < 0))
             .map(|(_, count)| count)
             .sum())
     }
@@ -310,13 +318,14 @@ impl IsotopeLabel {
         shift
     }
 
-    /// Atoms of this element in the terminal water (`H-` and `-OH`) that residue masses leave
-    /// out, as (N-terminal, C-terminal).
+    /// Atoms of this element in the terminal water that residue masses leave out, as
+    /// (N-terminal, C-terminal). All of it is C-terminal: fragment m/z puts the whole H2O in
+    /// every y ion and none in b ions (b = residues + charge protons).
     fn terminal_counts(self) -> (i32, i32) {
         match self {
             IsotopeLabel::Carbon13 | IsotopeLabel::Nitrogen15 => (0, 0),
             IsotopeLabel::Oxygen18 => (0, 1),
-            IsotopeLabel::Deuterium => (1, 1),
+            IsotopeLabel::Deuterium => (0, 2),
         }
     }
 
@@ -495,9 +504,8 @@ impl Peptide {
     ///
     /// Per residue rather than one total because fragments split the peptide: a b ion carries
     /// the atoms of its residues and of the N-terminal modification, a y ion those of its
-    /// residues and the C-terminal one. The terminal water folds the same way: its N-terminal
-    /// hydrogen onto the first residue, which every b ion holds, and its C-terminal hydroxyl onto
-    /// the last, which every y ion holds. Charge protons come from the solvent, not the labelled
+    /// residues and the C-terminal one. The terminal water folds onto the last residue, because
+    /// the fragment formulas count it in every y ion and in no b ion. Charge protons come from the solvent, not the labelled
     /// molecule, and stay light. With every labelled atom on a residue, the residue masses carry
     /// the whole shift into the precursor and every b and y ion. The model emits no neutral
     /// losses; one added later must subtract its lost atoms at their labelled mass.
@@ -917,8 +925,9 @@ mod tests {
     }
 
     /// Atom counts, by hand, for PEPTIDEK (C40 H65 N9 O16) and three of its fragments:
-    /// b2 = PE + the N-terminal H (C10 H15 N2 O4), y1 = K + the C-terminal OH (C6 H13 N2 O2),
-    /// y3 = DEK + OH (C15 H25 N4 O8). Each label shifts each ion by its count times the shift.
+    /// b2 = PE residues (C10 H14 N2 O4), y1 = K + H2O (C6 H14 N2 O2), y3 = DEK + H2O
+    /// (C15 H26 N4 O8); charge protons stay light. Each label shifts each ion by its count times
+    /// the shift.
     #[test]
     fn each_global_label_shifts_precursor_and_fragments_by_its_element_count() {
         let counts = |label: IsotopeLabel, precursor: f64, b2: f64, y1: f64, y3: f64| {
@@ -940,13 +949,21 @@ mod tests {
         );
         assert_shifts(
             "<D>PEPTIDEK",
-            counts(IsotopeLabel::Deuterium, 65.0, 15.0, 13.0, 25.0),
+            counts(IsotopeLabel::Deuterium, 65.0, 14.0, 14.0, 26.0),
         );
 
         let carbon = counts(IsotopeLabel::Carbon13, 40.0, 10.0, 6.0, 15.0);
         let nitrogen = counts(IsotopeLabel::Nitrogen15, 9.0, 2.0, 2.0, 4.0);
         let combined: Vec<f64> = carbon.iter().zip(nitrogen).map(|(c, n)| c + n).collect();
         assert_shifts("<13C><15N>PEPTIDEK", combined.try_into().unwrap());
+    }
+
+    /// A formula that swaps light atoms for heavy ones (`[13C2][12C-2]`) leaves fewer carbons of
+    /// unspecified isotope: C has 3, the swap takes 2 of them.
+    #[test]
+    fn explicit_light_isotope_removal_reduces_labelled_atoms() {
+        let peptide = crate::proforma::parse_peptide("<13C>AC[Formula:[13C2][12C-2]]").unwrap();
+        assert_eq!(peptide.label_counts(IsotopeLabel::Carbon13).unwrap(), [3, 1]);
     }
 
     /// Modification atoms are labelled too, but only those of unspecified isotope: TMT6plex

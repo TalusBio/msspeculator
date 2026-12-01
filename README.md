@@ -34,11 +34,12 @@ For an isotope-labelled proteome, pass a global label as a modification rule. `-
 labels every peptide; `--variable-mod '<15N>'` emits each peptide both unlabelled and labelled,
 without counting toward `--max-variable-mods`. Supported labels are `<13C>`, `<15N>`, `<18O>` and
 `<D>`, and one rule may apply several together (`<13C><15N>`). Any `--fixed-mod` or `--variable-mod`
-replaces that option's default, so restate the default to keep it:
+replaces that option's default, so restate the default to keep it. Labelled libraries need mzSpecLib
+output; DIA-NN TSV has no spelling for a global label:
 
 ```bash
 cargo run --manifest-path rust/Cargo.toml --release -p msspeculator-cli -- \
-  library --fasta yeast.fasta --out yeast-15n.tsv \
+  library --fasta yeast.fasta --out yeast-15n.mzspeclib.txt \
   --fixed-mod 'C[UNIMOD:4]' --fixed-mod '<15N>'
 ```
 
