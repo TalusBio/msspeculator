@@ -79,6 +79,9 @@ spans if a candidate matches a target; shuffle retries with the chosen seed. If 
 distinct, the builder warns and keeps the target unpaired. The builder assigns generated decoy flags
 and groups.
 
+Add `--ms-context INSTRUMENT::DETECTOR::FRAGMENTATION::ENERGY`, or `--nce` for the energy alone, to
+predict fragments for an acquisition setting, as in a FASTA build. Without either, none is applied.
+
 Use an exported checkpoint instead:
 
 ```bash
