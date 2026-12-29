@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use msspeculator_core::peptide::Peptide;
-use msspeculator_core::{predict_precursors, ModelSource, Precursor, PreparedContext};
+use msspeculator_core::{predict_precursors, ModelSource, MsContext, Precursor, PreparedContext};
 
 use crate::diann::DiannSink;
 use crate::library::{
@@ -39,6 +39,7 @@ pub struct PeptideLibraryOptions<'a> {
     pub peptides: &'a Path,
     pub out: &'a Path,
     pub config_out: Option<&'a Path>,
+    pub ms_context: Option<&'a MsContext>,
     pub min_intensity: f64,
     pub max_fragments: Option<usize>,
     pub generate_decoys: bool,
@@ -335,7 +336,7 @@ pub fn write_peptide_library(opts: &PeptideLibraryOptions<'_>) -> Result<Library
     reporter.at(Phase::Loading, 0, 0);
     let load_started = Instant::now();
     let loaded = msspeculator_core::load_source(opts.model.clone())?;
-    let context = PreparedContext::new(&loaded.artifact, None, None)?;
+    let context = PreparedContext::new(&loaded.artifact, opts.ms_context, None)?;
     let load_elapsed = load_started.elapsed();
     let (format, compressed) = output_spelling(opts.out);
     if format != LibraryFormat::MzSpecLib {
@@ -619,11 +620,18 @@ mod tests {
         );
         let out = Scratch::new("output.mzspeclib.txt");
         let sidecar = Scratch::new("output.config.json");
+        let setting = MsContext::Factors {
+            instrument: String::new(),
+            detector: "FTMS".into(),
+            fragmentation: "HCD".into(),
+            energy: Some(27.0),
+        };
         let stats = write_peptide_library(&PeptideLibraryOptions {
             model: ModelSource::Builtin(BuiltinModel::SmallV0),
             peptides: input.path(),
             out: out.path(),
             config_out: Some(sidecar.path()),
+            ms_context: Some(&setting),
             min_intensity: 0.01,
             max_fragments: Some(4),
             generate_decoys: true,
@@ -649,6 +657,7 @@ mod tests {
         assert_eq!(config["inputs"]["sequence"]["kind"], "peptides");
         assert!(config.get("digestion").is_none());
         assert_eq!(config["decoys"]["seed"], 42);
+        assert_eq!(config["context"]["ms"]["energy"], 27.0);
     }
 
     #[test]
@@ -663,6 +672,7 @@ mod tests {
             peptides: input.path(),
             out: out.path(),
             config_out: None,
+            ms_context: None,
             min_intensity: 0.01,
             max_fragments: Some(4),
             generate_decoys: false,
@@ -676,5 +686,41 @@ mod tests {
         let text = std::fs::read_to_string(out.path()).unwrap();
         assert!(text.contains("PEPTIDK/2"));
         assert!(text.contains("PEPTIDEK/2"));
+    }
+
+    #[test]
+    fn the_acquisition_setting_changes_the_predicted_peaks() {
+        let input = Scratch::holding("setting.tsv", "proforma\tprotein_ids\nPEPTIDEK/2\tP1\n");
+        let setting = MsContext::Factors {
+            instrument: String::new(),
+            detector: "FTMS".into(),
+            fragmentation: "HCD".into(),
+            energy: Some(27.0),
+        };
+        let peaks = |name: &str, ms_context: Option<&MsContext>| -> Vec<String> {
+            let out = Scratch::new(name);
+            write_peptide_library(&PeptideLibraryOptions {
+                model: ModelSource::Builtin(BuiltinModel::SmallV0),
+                peptides: input.path(),
+                out: out.path(),
+                config_out: None,
+                ms_context,
+                min_intensity: 0.01,
+                max_fragments: None,
+                generate_decoys: false,
+                decoy_method: DecoyMethod::Shuffle,
+                decoy_seed: 42,
+                progress: None,
+                before_writing: None,
+            })
+            .unwrap();
+            let text = std::fs::read_to_string(out.path()).unwrap();
+            let (_, peaks) = text.split_once("<Peaks>").unwrap();
+            peaks.lines().map(str::to_string).collect()
+        };
+        assert_ne!(
+            peaks("without.mzspeclib.txt", None),
+            peaks("with.mzspeclib.txt", Some(&setting))
+        );
     }
 }

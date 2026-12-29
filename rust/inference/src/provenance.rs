@@ -163,6 +163,27 @@ pub enum MsContextProvenance {
     },
 }
 
+impl From<&msspeculator_core::MsContext> for MsContextProvenance {
+    fn from(context: &msspeculator_core::MsContext) -> Self {
+        match context {
+            msspeculator_core::MsContext::Named(name) => Self::Named {
+                setup: name.clone(),
+            },
+            msspeculator_core::MsContext::Factors {
+                instrument,
+                detector,
+                fragmentation,
+                energy,
+            } => Self::Factors {
+                instrument: instrument.clone(),
+                detector: detector.clone(),
+                fragmentation: fragmentation.clone(),
+                energy: *energy,
+            },
+        }
+    }
+}
+
 /// What the retention numbers in this library actually are.
 #[derive(Clone, Debug, serde::Serialize)]
 #[non_exhaustive]
@@ -346,22 +367,7 @@ impl Settings {
                 max_variable_mods: opts.max_variable_mods,
             }),
             context: Contexts {
-                ms: opts.ms_context.map(|context| match context {
-                    msspeculator_core::MsContext::Named(name) => MsContextProvenance::Named {
-                        setup: name.clone(),
-                    },
-                    msspeculator_core::MsContext::Factors {
-                        instrument,
-                        detector,
-                        fragmentation,
-                        energy,
-                    } => MsContextProvenance::Factors {
-                        instrument: instrument.clone(),
-                        detector: detector.clone(),
-                        fragmentation: fragmentation.clone(),
-                        energy: *energy,
-                    },
-                }),
+                ms: opts.ms_context.map(MsContextProvenance::from),
                 chrom: opts.chrom_context.map(str::to_string),
             },
             fragments: FragmentPolicy {
@@ -468,7 +474,7 @@ pub(crate) fn resolve_peptide_provenance(
         digestion: None,
         modifications: None,
         context: Contexts {
-            ms: None,
+            ms: opts.ms_context.map(MsContextProvenance::from),
             chrom: None,
         },
         fragments: FragmentPolicy {

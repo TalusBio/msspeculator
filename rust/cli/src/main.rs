@@ -524,18 +524,18 @@ fn run_library(args: LibraryArgs) -> Result<()> {
     };
     let model = ModelSource::from_spec(&args.artifact.model)?;
     let stats = if let Some(peptides) = &args.peptides {
-        if args.artifact.activation.is_some()
-            || args.context.ms_context.is_some()
-            || args.context.nce.is_some()
-            || args.context.chrom_context.is_some()
-        {
-            bail!("peptide TSV builds do not support activation or acquisition context overrides");
+        if args.artifact.activation.is_some() || args.context.chrom_context.is_some() {
+            bail!(
+                "peptide TSV builds do not support activation or chromatography context overrides"
+            );
         }
+        let ms_context = args.context.ms_context();
         write_peptide_library(&PeptideLibraryOptions {
             model,
             peptides,
             out: &args.out,
             config_out: config_out.as_deref(),
+            ms_context: ms_context.as_ref(),
             min_intensity: args.min_intensity,
             max_fragments: args.max_fragments,
             generate_decoys: args.decoys,
