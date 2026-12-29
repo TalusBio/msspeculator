@@ -170,7 +170,7 @@ impl Artifact {
                 return Err(anyhow!("tensor {name} is not f32"));
             }
             let data = le_f32(view.data()).with_context(|| format!("decoding tensor {name}"))?;
-            tensors.insert(name.clone(), (view.shape().to_vec(), data));
+            tensors.insert(name.to_string(), (view.shape().to_vec(), data));
         }
         Ok(Self {
             tensors,
@@ -187,7 +187,7 @@ impl Artifact {
             .map(|(name, (shape, data))| (name, F32View { shape, data }))
             .collect();
         let info = HashMap::from([("msspeculator".to_string(), self.raw_meta.to_string())]);
-        safetensors::serialize_to_file(views, &Some(info), path.as_ref())
+        safetensors::serialize_to_file(views, Some(info), path.as_ref())
             .with_context(|| format!("writing {}", path.as_ref().display()))
     }
 
@@ -291,7 +291,7 @@ mod tests {
             shape: &[4],
             data: &data,
         };
-        safetensors::serialize_to_file([("model.rt_head.0.bias", view)], &Some(info), &path)
+        safetensors::serialize_to_file([("model.rt_head.0.bias", view)], Some(info), &path)
             .expect("writing the fixture");
         path
     }
