@@ -224,13 +224,10 @@ def test_rust_rejects_a_v1_artifact(artifact, tmp_path):
     assert "format_version" in r.stderr
 
 
-def _spectronaut_library(path, model, peptides):
-    """Write a Spectronaut TSV whose intensities are the model's own, shifted.
+def _spectronaut_library(path, artifact, peptides):
+    """Write a Spectronaut TSV of the model's own predictions for the named setup.
 
-    Predictions rather than random numbers so a fit has something coherent to find, and shifted
-    so the zero-context starting point is not already optimal, the point of the test is that
-    fitting moves the held-out score, which a library the model already predicts perfectly
-    could not show.
+    A fit starts from the blank context, so it has that setup to find.
     """
     header = (
         "ModifiedPeptide\tStrippedPeptide\tPrecursorMz\tPrecursorCharge\tTr_recalibrated\t"
@@ -238,18 +235,17 @@ def _spectronaut_library(path, model, peptides):
         "FragmentNumber\tFragmentCharge\tFragmentLossType\n"
     )
     rows = [header]
+    model, enc = artifact["model"], artifact["enc"]
+    ms_context = enc.setup_emb.weight[[enc.setup_row(artifact["setup"])]]
     for sequence in peptides:
         peptide = Peptide(sequence)
         batch = collate([Precursor(peptide, 2, "lib")])
         with torch.no_grad():
-            ms2 = model.forward_context(batch)["ms2"][0].numpy()
+            ms2 = model.forward_context(batch, ms_context=ms_context)["ms2"][0].numpy()
         sites = len(sequence) - 1
         for site in range(sites):
             for ion, (kind, z) in enumerate((("b", 1), ("y", 1), ("b", 2), ("y", 2))):
                 intensity = float(ms2[FRAG_OFFSET + site, ion])
-                # Tilt the spectrum along the fragment axis: a systematic distortion is what an
-                # acquisition context can absorb, unlike noise.
-                intensity *= 1.0 + 0.6 * (site / max(sites - 1, 1))
                 if intensity < 0.02:
                     continue
                 ordinal = site + 1 if kind == "b" else sites - site
@@ -276,7 +272,7 @@ def test_fit_context_improves_a_held_out_library_score(artifact, tmp_path):
     splits = {assign_split(s, SplitConfig()) for s in peptides}
     assert {"train", "val"} <= splits, f"fixture needs both splits, got {splits}"
 
-    library = _spectronaut_library(tmp_path / "lib.tsv", artifact["model"], peptides)
+    library = _spectronaut_library(tmp_path / "lib.tsv", artifact, peptides)
     r = subprocess.run(
         [
             _binary(),
@@ -351,7 +347,7 @@ def test_a_fitted_context_can_be_saved_and_then_addressed_by_name(artifact, tmp_
     number in the report describes something other than what was stored.
     """
     peptides = [f"PEPTIDE{chr(65 + i % 26)}{chr(65 + i // 26)}K" for i in range(220)]
-    library = _spectronaut_library(tmp_path / "lib.tsv", artifact["model"], peptides)
+    library = _spectronaut_library(tmp_path / "lib.tsv", artifact, peptides)
     out = tmp_path / "fitted.safetensors"
     r = subprocess.run(
         [

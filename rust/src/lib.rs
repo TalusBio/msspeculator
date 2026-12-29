@@ -456,7 +456,7 @@ impl PortableWeights {
         };
         let ms_shift = match &context {
             Some(vector) => Some(predictor.context_shift(vector.view()).map_err(to_pyerr)?),
-            None => None,
+            None => predictor.blank_context_shift().map_err(to_pyerr)?,
         };
 
         let (chrom_shift, chrom_affine) = match chrom_context {

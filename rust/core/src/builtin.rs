@@ -12,6 +12,8 @@
 use std::path::PathBuf;
 
 use anyhow::{anyhow, Context, Result};
+use blake2::digest::consts::U32;
+use blake2::{Blake2b, Digest};
 use serde::{Deserialize, Serialize};
 
 use crate::artifact::Artifact;
@@ -123,33 +125,29 @@ pub const MAX_BUNDLED_BYTES: usize = 4 << 20;
 ///
 /// Identity rather than integrity: two libraries generated from the same model and settings are
 /// the same library, and a name means nothing without it.
-fn hasher() -> blake2::Blake2bVar {
-    use blake2::digest::VariableOutput;
-    blake2::Blake2bVar::new(32).expect("32 is a valid blake2b output length")
-}
+type Hasher = Blake2b<U32>;
 
-fn hex(hasher: blake2::Blake2bVar) -> String {
-    use blake2::digest::VariableOutput;
-    let mut out = [0u8; 32];
-    hasher.finalize_variable(&mut out).expect("32-byte output");
-    out.iter().map(|byte| format!("{byte:02x}")).collect()
+fn hex(hasher: Hasher) -> String {
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// blake2b-256 of some bytes, hex.
 pub fn digest_bytes(bytes: &[u8]) -> String {
-    use blake2::digest::Update;
-    let mut hasher = hasher();
+    let mut hasher = Hasher::new();
     hasher.update(bytes);
     hex(hasher)
 }
 
 /// blake2b-256 of a file's bytes, hex, streamed so a multi-GB input is not held in memory.
 pub fn digest_file(path: &std::path::Path) -> Result<String> {
-    use blake2::digest::Update;
     use std::io::Read;
     let mut file =
         std::fs::File::open(path).with_context(|| format!("hashing {}", path.display()))?;
-    let mut hasher = hasher();
+    let mut hasher = Hasher::new();
     let mut buffer = vec![0u8; 1 << 20];
     loop {
         let read = file.read(&mut buffer)?;

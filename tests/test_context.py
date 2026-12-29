@@ -77,6 +77,7 @@ def test_a_new_source_cannot_renumber_trained_rows(tmp_path):
 
 def test_zero_ms_context_is_base_ms2():
     m = build_student("small").eval()
+    torch.nn.init.normal_(m.ms_to_frag.bias)  # as after training
     b = _batch()
     base = m.forward(b)
     ctx = torch.zeros(2, m.cfg.context_dim)

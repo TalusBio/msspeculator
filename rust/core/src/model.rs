@@ -393,6 +393,15 @@ impl<'a> Predictor<'a> {
         ))
     }
 
+    /// The shift when no acquisition context is given: that of the zero vector, which is not
+    /// zero once `ms_to_frag.bias` has trained. `None` for a model without context.
+    pub fn blank_context_shift(&self) -> Result<Option<Array1<f32>>> {
+        match self.cfg().context_dim {
+            0 => Ok(None),
+            dim => self.context_shift(Array1::zeros(dim).view()).map(Some),
+        }
+    }
+
     /// ms_context for a named acquisition setup (`enc.setup_emb.weight` row lookup).
     ///
     /// The alternative to [`Self::encode_ms_context`], not a variant of it: a published library
