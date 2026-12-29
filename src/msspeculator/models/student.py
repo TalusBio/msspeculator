@@ -193,7 +193,7 @@ class StudentModel(nn.Module):
         self.rt_head = nn.Sequential(nn.Linear(d, d), cfg.act_module(), nn.Linear(d, 1))
         self.ccs_head = nn.Sequential(nn.Linear(ccs_in, d), cfg.act_module(), nn.Linear(d, 1))
 
-        # Context projections (zero-init bias -> zero context = base). ms_context feeds the
+        # Context projections. The biases start at zero but train. ms_context feeds the
         # per-fragment features; chrom_context feeds the RT head. CCS takes NO acquisition
         # context (peptide + charge only).
         self.ms_to_frag = self.chrom_to_rt = None
@@ -347,6 +347,8 @@ class StudentModel(nn.Module):
         ms2_feat, ccs_feat, rt_feat = frag_feat, pooled, pooled
         if ms_context is not None:
             ms2_feat = ms2_feat + self.ms_to_frag(ms_context).unsqueeze(1)
+        elif self.ms_to_frag is not None:  # no context is the zero vector, whose shift is the bias
+            ms2_feat = ms2_feat + self.ms_to_frag.bias
         if chrom_context is not None:
             rt_feat = rt_feat + self.chrom_to_rt(chrom_context)
 

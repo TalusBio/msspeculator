@@ -96,7 +96,7 @@ impl PreparedContext {
             Some(MsContext::Named(setup)) => {
                 Some(predictor.context_shift(predictor.named_ms_context(setup)?.view())?)
             }
-            None => None,
+            None => predictor.blank_context_shift()?,
         };
         // A named dataset supplies both its feature shift and output affine. Resolving only one
         // would silently apply half of the chromatography adaptation fitted during training.
@@ -413,6 +413,22 @@ mod tests {
                 assert!((a - b).abs() < 1e-5, "{a} {b}");
             }
         }
+    }
+
+    #[test]
+    fn no_context_predicts_as_a_blank_one() {
+        let artifact = load_source(ModelSource::Builtin(BuiltinModel::SmallV0))
+            .unwrap()
+            .artifact;
+        let blank = MsContext::Factors {
+            instrument: String::new(),
+            detector: String::new(),
+            fragmentation: String::new(),
+            energy: None,
+        };
+        let without = predict(&artifact, "PEPTIDEK", 2, None, None, 0.0).unwrap();
+        let with_blank = predict(&artifact, "PEPTIDEK", 2, Some(&blank), None, 0.0).unwrap();
+        assert_eq!(without.fragments.rel, with_blank.fragments.rel);
     }
 
     #[test]

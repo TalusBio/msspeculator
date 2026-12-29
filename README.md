@@ -80,7 +80,8 @@ distinct, the builder warns and keeps the target unpaired. The builder assigns g
 and groups.
 
 Add `--ms-context INSTRUMENT::DETECTOR::FRAGMENTATION::ENERGY`, or `--nce` for the energy alone, to
-predict fragments for an acquisition setting, as in a FASTA build. Without either, none is applied.
+predict fragments for an acquisition setting, as in a FASTA build. Without either, the setting counts
+as unknown.
 
 Use an exported checkpoint instead:
 

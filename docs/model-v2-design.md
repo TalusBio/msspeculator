@@ -40,15 +40,15 @@ MS factors:  instrument, detector, fragmentation_type ── Emb each ─┐
 dataset (N)  ── ChromRunbook (Emb, row 0 = iRT-neutral) ────────────────▶ (N,E)
                  └─ per-dataset exp(log_scale), shift ──────────────────▶ raw-RT affine
 
-Fragments:  (PeptideRepr ⊕ broadcast MSContext ⊕ broadcast ChargeEmb)
+Fragments:  (PeptideRepr ⊕ broadcast ms_to_frag(MSContext) ⊕ broadcast ChargeEmb)
             ─▶ FragRepr (N,S,E) ─▶ [FragBackbone: identity in v1] ─▶ Decoder (Linear E→W) ─▶ MS2 (N,S,W)
 Mobility:   (Pooled ⊕ ChargeEmb)                 ─▶ MLP ─▶ CCS (N,1)
 Retention:  (Pooled ⊕ ChromRunbook[dataset])     ─▶ MLP ─▶ base RT
              base RT × exp(log_scale[dataset]) + shift[dataset] ───────▶ raw RT (N,1)
 ```
 
-`⊕` = elementwise sum (every term is dim E; the zero vector is a strict no-op, so blank context
-= base prediction). Broadcast expands `(N,E)` to `(N,S,E)` for the per-residue fragment path.
+`⊕` = elementwise sum (every term is dim E; passing no MS context is passing the zero vector, so blank
+context = base prediction). Broadcast expands `(N,E)` to `(N,S,E)` for the per-residue fragment path.
 
 ## Factors
 
