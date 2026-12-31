@@ -341,7 +341,12 @@ fn run(sink: impl LibrarySink) -> anyhow::Result<()> {
 A `PeptideGroup` is a target, a target with its decoy, or a decoy alone, at one charge. Groups are
 numbered from 1 in the order given, and that number is `SpectrumRow.decoy_group`.
 `generate_decoys` adds a decoy to each group that holds only a target. A TSV refuses a decoy whose
-group has no target, because there it means a mistyped group ID.
+group has no target, because there it means a mistyped group ID. `proteins` may be empty when they
+are unknown; a TSV requires them.
+
+A model takes a limited range of peptide lengths and charges. An input outside it is refused before
+the sink is called. To ask first, load the model and call
+`artifact.meta.config.check_precursor(&peptide, charge)`.
 
 Prediction runs on the calling thread, so this sink may borrow from the caller. The provenance
 records the input as `in_memory_peptides`, identified by a digest of the list.
