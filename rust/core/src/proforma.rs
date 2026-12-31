@@ -8,19 +8,81 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{bail, Context, Result};
 use pest::iterators::Pair;
 use pest::Parser;
 use pest_derive::Parser;
 
-use crate::composition::AtomicComposition;
+use crate::composition::{AtomicComposition, CompositionError};
 use crate::peptide::{
-    EncodingRoute, IsotopeLabel, IsotopeLabels, LabelInsert, ModSpec, Peptide, Site,
+    EncodingRoute, IsotopeLabel, IsotopeLabels, LabelInsert, ModSpec, Peptide, PeptideError, Site,
 };
+use crate::unimod::UnknownAccession;
 
 #[derive(Parser)]
 #[grammar = "proforma.pest"]
 struct ProFormaParser;
+
+/// Which kind of text could not be read, as it was given.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum ProformaError {
+    #[error("invalid modified peptide {input:?}")]
+    Peptide {
+        input: String,
+        source: Box<NotationError>,
+    },
+    #[error("invalid PROSPECT modified sequence {input:?}")]
+    Prospect {
+        input: String,
+        source: Box<NotationError>,
+    },
+    #[error("invalid modification {input:?}")]
+    Modification {
+        input: String,
+        source: Box<NotationError>,
+    },
+    #[error("invalid modification rule {input:?}")]
+    Rule {
+        input: String,
+        source: Box<NotationError>,
+    },
+}
+
+/// What is wrong with the text a [`ProformaError`] names.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum NotationError {
+    #[error(transparent)]
+    Syntax(#[from] Box<pest::error::Error<Rule>>),
+    #[error(
+        "expected a UNIMOD accession (\"UNIMOD:35\"), an elemental formula (\"Formula:H2O\"), or a \
+         signed mass delta (\"+15.994915\")"
+    )]
+    NotADescriptor,
+    #[error("isotope number {text} is not a positive 32-bit integer")]
+    IsotopeNumber { text: String },
+    #[error("formula cardinality {text} is not a nonzero 32-bit integer")]
+    Cardinality { text: String },
+    #[error("UNIMOD accession {text} is not a 32-bit integer")]
+    AccessionNumber { text: String },
+    #[error(transparent)]
+    UnknownAccession(#[from] UnknownAccession),
+    #[error("mass delta {text} must be finite and nonzero")]
+    MassDelta { text: String },
+    #[error("cannot calculate Formula:{formula} mass")]
+    FormulaMass {
+        formula: String,
+        source: CompositionError,
+    },
+    #[error(
+        "unsupported global label <{label}>; the supported global isotope labels are <13C>, \
+         <15N>, <18O> and <D>"
+    )]
+    UnsupportedLabel { label: String },
+    #[error("global label <{label}> repeated")]
+    RepeatedLabel { label: String },
+    /// A label over atoms that cannot be counted.
+    #[error(transparent)]
+    Peptide(#[from] PeptideError),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModificationTarget {
@@ -35,30 +97,27 @@ pub struct ModificationRule {
     pub spec: ModSpec,
 }
 
-fn positive_u32(pair: Pair<'_, Rule>, what: &str) -> Result<u32> {
-    let value: u32 = pair
-        .as_str()
-        .parse()
-        .with_context(|| format!("invalid {what} {:?}", pair.as_str()))?;
-    if value == 0 {
-        bail!("{what} must be positive, got 0");
-    }
-    Ok(value)
+fn parse(rule: Rule, input: &str) -> Result<Pair<'_, Rule>, NotationError> {
+    let mut parsed = ProFormaParser::parse(rule, input).map_err(Box::new)?;
+    Ok(parsed.next().expect("a successful parse is not empty"))
 }
 
-fn cardinality(pair: Option<Pair<'_, Rule>>) -> Result<i32> {
+fn isotope_number(pair: Pair<'_, Rule>) -> Result<u32, NotationError> {
+    let value = pair.as_str().parse().ok().filter(|value| *value != 0);
+    value.ok_or_else(|| NotationError::IsotopeNumber {
+        text: pair.as_str().to_string(),
+    })
+}
+
+fn cardinality(pair: Option<Pair<'_, Rule>>) -> Result<i32, NotationError> {
     let Some(pair) = pair else { return Ok(1) };
-    let value: i32 = pair
-        .as_str()
-        .parse()
-        .with_context(|| format!("invalid formula cardinality {:?}", pair.as_str()))?;
-    if value == 0 {
-        bail!("formula cardinality zero is not supported");
-    }
-    Ok(value)
+    let value = pair.as_str().parse().ok().filter(|value| *value != 0);
+    value.ok_or_else(|| NotationError::Cardinality {
+        text: pair.as_str().to_string(),
+    })
 }
 
-fn parse_formula(pair: Pair<'_, Rule>) -> Result<(String, AtomicComposition)> {
+fn parse_formula(pair: Pair<'_, Rule>) -> Result<(String, AtomicComposition), NotationError> {
     let text = pair
         .as_str()
         .strip_prefix("Formula:")
@@ -77,10 +136,8 @@ fn parse_formula(pair: Pair<'_, Rule>) -> Result<(String, AtomicComposition)> {
             }
             Rule::isotope_atom => {
                 let mut fields = atom.into_inner();
-                let isotope = positive_u32(
-                    fields.next().expect("isotope atom has no isotope number"),
-                    "isotope number",
-                )?;
+                let isotope =
+                    isotope_number(fields.next().expect("isotope atom has no isotope number"))?;
                 let element = fields.next().expect("isotope atom has no element");
                 let count = cardinality(fields.next())?;
                 counts.push((format!("{isotope}{}", element.as_str()), count));
@@ -97,9 +154,8 @@ fn parse_formula(pair: Pair<'_, Rule>) -> Result<(String, AtomicComposition)> {
 /// it arrives: as `[UNIMOD:4]` inside a peptide, or as the string `"UNIMOD:4"` for one site.
 /// Without that sharing the binding produced a `Named("UNIMOD:4")`, whose mass lookup then failed
 /// against a table keyed on titles.
-pub fn unimod_spec(accession: u32) -> Result<ModSpec> {
-    let entry = crate::unimod::by_accession(accession)
-        .with_context(|| format!("unknown UNIMOD accession {accession}"))?;
+pub fn unimod_spec(accession: u32) -> Result<ModSpec, UnknownAccession> {
+    let entry = crate::unimod::require(accession)?;
     let route = match entry.comp.element_comp() {
         Ok(_) => EncodingRoute::Composition,
         Err(reason) => {
@@ -114,23 +170,27 @@ pub fn unimod_spec(accession: u32) -> Result<ModSpec> {
     Ok(ModSpec::Unimod { accession, route })
 }
 
-fn parse_modification(pair: Pair<'_, Rule>) -> Result<ModSpec> {
+fn parse_modification(pair: Pair<'_, Rule>) -> Result<ModSpec, NotationError> {
     debug_assert_eq!(pair.as_rule(), Rule::modification);
     let descriptor = pair.into_inner().next().expect("modification is empty");
     match descriptor.as_rule() {
         Rule::unimod => {
-            let accession: u32 = descriptor
+            let text = descriptor
                 .as_str()
                 .strip_prefix("UNIMOD:")
-                .expect("UNIMOD grammar lost prefix")
-                .parse()
-                .context("invalid UNIMOD accession")?;
-            unimod_spec(accession)
+                .expect("UNIMOD grammar lost prefix");
+            let accession = text.parse().map_err(|_| NotationError::AccessionNumber {
+                text: text.to_string(),
+            })?;
+            Ok(unimod_spec(accession)?)
         }
         Rule::mass_delta => {
-            let mass: f64 = descriptor.as_str().parse().context("invalid mass delta")?;
+            let text = descriptor.as_str();
+            let mass: f64 = text.parse().expect("the grammar admits only decimals");
             if !mass.is_finite() || mass == 0.0 {
-                bail!("mass delta must be finite and nonzero");
+                return Err(NotationError::MassDelta {
+                    text: text.to_string(),
+                });
             }
             Ok(ModSpec::MassOnly(mass))
         }
@@ -138,7 +198,10 @@ fn parse_modification(pair: Pair<'_, Rule>) -> Result<ModSpec> {
             let (formula, composition) = parse_formula(descriptor)?;
             let mass = composition
                 .mono_mass(crate::unimod::nuclide_masses())
-                .with_context(|| format!("cannot calculate Formula:{formula} mass"))?;
+                .map_err(|source| NotationError::FormulaMass {
+                    formula: formula.clone(),
+                    source,
+                })?;
             let route = match composition.element_comp() {
                 Ok(_) => EncodingRoute::Composition,
                 Err(reason) => {
@@ -165,7 +228,14 @@ fn parse_modification(pair: Pair<'_, Rule>) -> Result<ModSpec> {
 /// This is the site-at-a-time entry point used by the Python `(site, spec)` tuple API, and it goes
 /// through the same grammar rule as a bracketed modification inside a peptide. Sharing the rule is
 /// the point: the two ways a modification can arrive cannot drift into two vocabularies.
-pub fn parse_descriptor(input: &str) -> Result<ModSpec> {
+pub fn parse_descriptor(input: &str) -> Result<ModSpec, ProformaError> {
+    descriptor(input).map_err(|source| ProformaError::Modification {
+        input: input.to_string(),
+        source: Box::new(source),
+    })
+}
+
+fn descriptor(input: &str) -> Result<ModSpec, NotationError> {
     let bracketed = format!("[{input}]");
     let pair = ProFormaParser::parse(Rule::modification, &bracketed)
         .ok()
@@ -173,27 +243,26 @@ pub fn parse_descriptor(input: &str) -> Result<ModSpec> {
         // A prefix match leaves a tail: pest only anchors at the start without SOI/EOI, so
         // "UNIMOD:4junk" would otherwise parse as accession 4 with the tail silently dropped.
         .filter(|pair| pair.as_str().len() == bracketed.len())
-        .with_context(|| {
-            format!(
-                "invalid modification {input:?}: expected a UNIMOD accession (\"UNIMOD:35\"), an \
-                 elemental formula (\"Formula:H2O\"), or a signed mass delta (\"+15.994915\")"
-            )
-        })?;
+        .ok_or(NotationError::NotADescriptor)?;
     parse_modification(pair)
 }
 
-pub fn parse_peptide(input: &str) -> Result<Peptide> {
-    let mut parsed = ProFormaParser::parse(Rule::peptide, input)
-        .map_err(|err| anyhow::anyhow!("invalid modified peptide {input:?}: {err}"))?;
-    let peptide = parsed.next().expect("successful peptide parse is empty");
+pub fn parse_peptide(input: &str) -> Result<Peptide, ProformaError> {
+    peptide(input).map_err(|source| ProformaError::Peptide {
+        input: input.to_string(),
+        source: Box::new(source),
+    })
+}
+
+fn peptide(input: &str) -> Result<Peptide, NotationError> {
+    let peptide = parse(Rule::peptide, input)?;
     let mut sequence = String::new();
     let mut mods = Vec::new();
     let mut labels = IsotopeLabels::NATURAL;
     for part in peptide.into_inner() {
         match part.as_rule() {
             Rule::global_label => {
-                insert_global_label(&mut labels, part)
-                    .with_context(|| format!("invalid modified peptide {input:?}"))?;
+                insert_global_label(&mut labels, part)?;
             }
             Rule::n_term => {
                 let modification = part.into_inner().next().expect("empty N-terminal rule");
@@ -220,9 +289,7 @@ pub fn parse_peptide(input: &str) -> Result<Peptide> {
     // Refused here, at the boundary, rather than at first mass: a label over a modification
     // whose atoms cannot be counted has no correct mass to defer to.
     for label in labels.iter() {
-        peptide
-            .label_counts(label)
-            .with_context(|| format!("invalid modified peptide {input:?}"))?;
+        peptide.label_counts(label)?;
     }
     Ok(peptide)
 }
@@ -240,9 +307,11 @@ pub fn parse_peptide(input: &str) -> Result<Peptide> {
 /// does the work. Degenerate input is accepted at this boundary only; everything downstream holds
 /// the canonical form that [`Peptide::modified_sequence`] emits, and anything PROSPECT did not
 /// actually contain stays an error rather than becoming a second dialect to support forever.
-pub fn parse_prospect_peptide(input: &str) -> Result<Peptide> {
-    parse_peptide(&insert_missing_nterm_separator(input))
-        .with_context(|| format!("invalid PROSPECT modified sequence {input:?}"))
+pub fn parse_prospect_peptide(input: &str) -> Result<Peptide, ProformaError> {
+    peptide(&insert_missing_nterm_separator(input)).map_err(|source| ProformaError::Prospect {
+        input: input.to_string(),
+        source: Box::new(source),
+    })
 }
 
 /// Insert the ProForma N-terminal separator when a leading modification lacks it.
@@ -268,22 +337,25 @@ fn insert_missing_nterm_separator(input: &str) -> String {
 ///
 /// Every body other than the four supported isotopes is refused by name, never ignored: ignoring
 /// it would emit masses for a molecule other than the one written.
-fn insert_global_label(labels: &mut IsotopeLabels, pair: Pair<'_, Rule>) -> Result<()> {
+fn insert_global_label(
+    labels: &mut IsotopeLabels,
+    pair: Pair<'_, Rule>,
+) -> Result<(), NotationError> {
     assert_eq!(pair.as_rule(), Rule::global_label);
     let body = pair
         .into_inner()
         .next()
         .expect("empty global label")
         .as_str();
-    let label = IsotopeLabel::from_proforma(body).with_context(|| {
-        format!(
-            "unsupported global label <{body}>; the supported global isotope labels are <13C>, \
-             <15N>, <18O> and <D>"
-        )
-    })?;
+    let label =
+        IsotopeLabel::from_proforma(body).ok_or_else(|| NotationError::UnsupportedLabel {
+            label: body.to_string(),
+        })?;
     match labels.insert(label) {
         LabelInsert::Added => Ok(()),
-        LabelInsert::AlreadyPresent => bail!("global label <{body}> repeated"),
+        LabelInsert::AlreadyPresent => Err(NotationError::RepeatedLabel {
+            label: body.to_string(),
+        }),
     }
 }
 
@@ -303,19 +375,21 @@ pub enum LibraryRule {
 ///
 /// On syntax errors, unsupported or repeated labels, and anything
 /// [`parse_modification_rule`] refuses.
-pub fn parse_library_rule(input: &str) -> Result<LibraryRule> {
-    let mut parsed = ProFormaParser::parse(Rule::library_rule, input)
-        .map_err(|err| anyhow::anyhow!("invalid modification rule {input:?}: {err}"))?;
-    let outer = parsed
-        .next()
-        .expect("successful library rule parse is empty");
+pub fn parse_library_rule(input: &str) -> Result<LibraryRule, ProformaError> {
+    library_rule(input).map_err(|source| ProformaError::Rule {
+        input: input.to_string(),
+        source: Box::new(source),
+    })
+}
+
+fn library_rule(input: &str) -> Result<LibraryRule, NotationError> {
+    let outer = parse(Rule::library_rule, input)?;
     let rule = outer.into_inner().next().expect("library rule is empty");
     match rule.as_rule() {
         Rule::global_label_rule => {
             let mut labels = IsotopeLabels::NATURAL;
             for label in rule.into_inner() {
-                insert_global_label(&mut labels, label)
-                    .with_context(|| format!("invalid modification rule {input:?}"))?;
+                insert_global_label(&mut labels, label)?;
             }
             assert!(!labels.is_natural());
             Ok(LibraryRule::Labels(labels))
@@ -333,12 +407,15 @@ pub fn parse_library_rule(input: &str) -> Result<LibraryRule> {
 ///
 /// On syntax errors and unknown modifications. A global label is not a site rule; see
 /// [`parse_library_rule`].
-pub fn parse_modification_rule(input: &str) -> Result<ModificationRule> {
-    let mut parsed = ProFormaParser::parse(Rule::modification_rule, input)
-        .map_err(|err| anyhow::anyhow!("invalid modification rule {input:?}: {err}"))?;
-    let outer = parsed
-        .next()
-        .expect("successful modification rule parse is empty");
+pub fn parse_modification_rule(input: &str) -> Result<ModificationRule, ProformaError> {
+    modification_rule(input).map_err(|source| ProformaError::Rule {
+        input: input.to_string(),
+        source: Box::new(source),
+    })
+}
+
+fn modification_rule(input: &str) -> Result<ModificationRule, NotationError> {
+    let outer = parse(Rule::modification_rule, input)?;
     let rule = outer
         .into_inner()
         .next()
@@ -346,7 +423,7 @@ pub fn parse_modification_rule(input: &str) -> Result<ModificationRule> {
     site_rule(rule)
 }
 
-fn site_rule(rule: Pair<'_, Rule>) -> Result<ModificationRule> {
+fn site_rule(rule: Pair<'_, Rule>) -> Result<ModificationRule, NotationError> {
     let (target, modification) = match rule.as_rule() {
         Rule::n_term_rule => (
             ModificationTarget::PeptideNTerm,

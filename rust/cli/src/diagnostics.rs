@@ -414,7 +414,7 @@ pub fn run_doctor(artifact: &Artifact, output_dir: &Path) -> Result<DoctorReport
             predict(artifact, standard.peptide, standard.charge, None, None, 0.0)
                 .map(|prediction| f64::from(prediction.rt))
         })
-        .collect::<Result<_>>()?;
+        .collect::<Result<_, _>>()?;
     let summary = summarize(&observed, &predicted);
     let spectra = score_reference_spectra(artifact)?;
     let terminal_plot = render_terminal(&observed, &predicted);

@@ -8,8 +8,17 @@
 use ndarray::{Array1, Array2, Array3};
 
 use crate::chem::{H2O, ION_TYPES, PROTON};
-use crate::peptide::Peptide;
+use crate::peptide::{Peptide, PeptideError};
 use crate::tokenize::{self, AA_OFFSET, CTERM_IDX, NTERM_IDX, PAD_IDX};
+
+/// Why peptides cannot be packed into one bucket.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum BucketError {
+    #[error("peptide of length {peptide} in a bucket of length {bucket}")]
+    Length { peptide: usize, bucket: usize },
+    #[error(transparent)]
+    Peptide(#[from] PeptideError),
+}
 
 pub struct BucketArrays {
     pub tokens: Array2<i64>,
@@ -31,7 +40,7 @@ pub fn bucket_arrays(
     peptides: &[Peptide],
     charges: &[i64],
     length: usize,
-) -> anyhow::Result<BucketArrays> {
+) -> Result<BucketArrays, BucketError> {
     let b = peptides.len();
     // N/C-term tokens are mandatory: 2 extra columns, residues start at index 1.
     let extra = 2;
@@ -42,10 +51,10 @@ pub fn bucket_arrays(
     for i in 0..b {
         let s = peptides[i].sequence.as_bytes();
         if s.len() != length {
-            anyhow::bail!(
-                "peptide of length {} in a bucket of length {length}",
-                s.len()
-            );
+            return Err(BucketError::Length {
+                peptide: s.len(),
+                bucket: length,
+            });
         }
         tokens[[i, 0]] = NTERM_IDX;
         tokens[[i, 1 + length]] = CTERM_IDX;

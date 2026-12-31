@@ -10,7 +10,7 @@ use std::borrow::Borrow;
 use ndarray::{Array1, Array2, Array3};
 
 use crate::composition::N_ELEMENTS;
-use crate::peptide::{Peptide, Site};
+use crate::peptide::{Peptide, PeptideError, Site};
 
 // Vocab contract, single home. The pyo3 ext re-exports these.
 pub const AA_OFFSET: i64 = 65; // ord('A')
@@ -65,7 +65,14 @@ fn site_column(site: &Site, seq_len: usize) -> usize {
 /// [`Peptide::validate_mod_specs`] for why there is no correct silent behavior. `mod_has_composition` is
 /// one boolean per column and both runtimes route the whole column on it, so the loser's
 /// channel would simply never reach the model.
-pub fn mod_arrays<P: Borrow<Peptide>>(peptides: &[P], tok_len: usize) -> anyhow::Result<ModArrays> {
+///
+/// # Panics
+///
+/// When `tok_len` is too small for a modified peptide.
+pub fn mod_arrays<P: Borrow<Peptide>>(
+    peptides: &[P],
+    tok_len: usize,
+) -> Result<ModArrays, PeptideError> {
     let b = peptides.len();
     let mut mod_comp = Array3::<f32>::zeros((b, tok_len, N_ELEMENTS));
     let mut mod_mass = Array2::<f32>::zeros((b, tok_len));
@@ -82,13 +89,17 @@ pub fn mod_arrays<P: Borrow<Peptide>>(peptides: &[P], tok_len: usize) -> anyhow:
             // tok_len` would silently write the mod into a padding column instead of erroring.
             if let Site::Residue(j) = site {
                 if *j >= n {
-                    anyhow::bail!("mod site {j} out of range for length {n}");
+                    return Err(PeptideError::SiteOutOfRange {
+                        index: *j,
+                        length: n,
+                    });
                 }
             }
             let col = site_column(site, n);
-            if col >= tok_len {
-                anyhow::bail!("column {col} for mod site {site:?} exceeds token width {tok_len}");
-            }
+            assert!(
+                col < tok_len,
+                "column {col} for mod site {site:?} exceeds token width {tok_len}"
+            );
             mod_mass[[i, col]] += spec.delta_mass()? as f32;
             mod_present[[i, col]] = true;
             if let Some(ec) = spec.element_comp()? {
@@ -110,7 +121,7 @@ pub fn mod_arrays<P: Borrow<Peptide>>(peptides: &[P], tok_len: usize) -> anyhow:
 /// Pack precursors into `Batch` arrays. `peptides[i].mods` sites are mapped onto the token
 /// grid via `mod_arrays`: `Site::Residue(j)` lands at `off + j`; termini get their own column
 /// (index 0 and `1 + len`).
-pub fn collate(peptides: &[Peptide], charges: &[i64]) -> anyhow::Result<CollateArrays> {
+pub fn collate(peptides: &[Peptide], charges: &[i64]) -> Result<CollateArrays, PeptideError> {
     let b = peptides.len();
     // N/C-term tokens are mandatory: 2 extra columns, residues start at index 1.
     let extra = 2;

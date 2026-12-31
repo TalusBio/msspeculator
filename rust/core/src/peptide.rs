@@ -1,6 +1,54 @@
 //! Modified peptide. It holds data plus mass/rendering behavior.
 
-use crate::{chem, composition::AtomicComposition};
+use crate::chem::{self, UnsupportedResidue};
+use crate::composition::{AtomicComposition, CompositionError};
+use crate::proforma::ProformaError;
+use crate::unimod::UnknownAccession;
+
+/// Why a modification has no mass or no atoms to count.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum ModSpecError {
+    #[error(transparent)]
+    UnknownAccession(#[from] UnknownAccession),
+    #[error(
+        "mass delta [{mass:+}] has no elemental composition, so a global isotope label cannot \
+         count its {element} atoms; write it as a UNIMOD accession or a Formula"
+    )]
+    NoComposition { mass: f64, element: String },
+    #[error(transparent)]
+    Composition(#[from] CompositionError),
+}
+
+/// Why a peptide has no masses or model input.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum PeptideError {
+    #[error("empty peptide has no residues")]
+    Empty,
+    #[error(transparent)]
+    UnsupportedResidue(#[from] UnsupportedResidue),
+    #[error("mod site {index} out of range for length {length}")]
+    SiteOutOfRange { index: usize, length: usize },
+    #[error(
+        "site {site:?} of {peptide} carries both a composition-routed modification and a \
+         mass-routed delta ([{}] and [{}]); a single site has one encoder route and therefore \
+         cannot carry one of each",
+        .modifications[0], .modifications[1]
+    )]
+    MixedRoutes {
+        site: Site,
+        peptide: String,
+        modifications: [String; 2],
+    },
+    #[error("residue {residue} of {peptide} has {count} {element} atoms after its modifications")]
+    NegativeAtoms {
+        residue: usize,
+        peptide: String,
+        element: &'static str,
+        count: i32,
+    },
+    #[error(transparent)]
+    Modification(#[from] ModSpecError),
+}
 
 /// Where a modification sits. Ordering is deliberate: `derive(Ord)` uses declaration order, so
 /// sorting a mods vector already produces N-term → residues → C-term without a custom compare.
@@ -134,16 +182,15 @@ impl ModSpec {
     }
 
     /// Monoisotopic delta in Da. Errors on an unresolvable name rather than contributing zero.
-    pub fn delta_mass(&self) -> anyhow::Result<f64> {
+    pub fn delta_mass(&self) -> Result<f64, ModSpecError> {
         match self {
             ModSpec::MassOnly(m) => Ok(*m),
             ModSpec::Unimod { accession, .. } => {
-                let entry = crate::unimod::by_accession(*accession)
-                    .ok_or_else(|| anyhow::anyhow!("unknown UNIMOD accession {accession}"))?;
-                entry.comp.mono_mass(crate::unimod::nuclide_masses())
+                let entry = crate::unimod::require(*accession)?;
+                Ok(entry.comp.mono_mass(crate::unimod::nuclide_masses())?)
             }
             ModSpec::Formula { composition, .. } => {
-                composition.mono_mass(crate::unimod::nuclide_masses())
+                Ok(composition.mono_mass(crate::unimod::nuclide_masses())?)
             }
         }
     }
@@ -159,18 +206,16 @@ impl ModSpec {
     /// # Errors
     ///
     /// For a mass-only delta, which has no composition to count, and for an unknown accession.
-    pub fn element_count(&self, element: &str) -> anyhow::Result<i32> {
+    pub fn element_count(&self, element: &str) -> Result<i32, ModSpecError> {
         let composition = match self {
-            ModSpec::Unimod { accession, .. } => {
-                &crate::unimod::by_accession(*accession)
-                    .ok_or_else(|| anyhow::anyhow!("unknown UNIMOD accession {accession}"))?
-                    .comp
-            }
+            ModSpec::Unimod { accession, .. } => &crate::unimod::require(*accession)?.comp,
             ModSpec::Formula { composition, .. } => composition,
-            ModSpec::MassOnly(mass) => anyhow::bail!(
-                "mass delta [{mass:+}] has no elemental composition, so a global isotope label \
-                 cannot count its {element} atoms; write it as a UNIMOD accession or a Formula"
-            ),
+            ModSpec::MassOnly(mass) => {
+                return Err(ModSpecError::NoComposition {
+                    mass: *mass,
+                    element: element.to_string(),
+                })
+            }
         };
         let light = match element {
             "C" => "12C",
@@ -189,16 +234,15 @@ impl ModSpec {
 
     /// Composition input for the model, or `None` when this modification explicitly routes
     /// through the scalar mass encoder.
-    pub fn element_comp(&self) -> anyhow::Result<Option<[i8; crate::composition::N_ELEMENTS]>> {
+    pub fn element_comp(
+        &self,
+    ) -> Result<Option<[i8; crate::composition::N_ELEMENTS]>, ModSpecError> {
         match self {
             ModSpec::Unimod {
                 accession,
                 route: EncodingRoute::Composition,
             } => Ok(Some(
-                crate::unimod::by_accession(*accession)
-                    .ok_or_else(|| anyhow::anyhow!("unknown UNIMOD accession {accession}"))?
-                    .comp
-                    .element_comp()?,
+                crate::unimod::require(*accession)?.comp.element_comp()?,
             )),
             ModSpec::Formula {
                 composition,
@@ -450,7 +494,7 @@ impl Peptide {
     /// Checked on `Site`, not on the residue index `residue_masses` folds onto, so this agrees
     /// exactly with `mod_arrays`' notion of a column: an N-term mod and a `Residue(0)` mod are
     /// different sites even though both add to residue 0's mass.
-    pub fn validate_mod_specs(&self) -> anyhow::Result<()> {
+    pub fn validate_mod_specs(&self) -> Result<(), PeptideError> {
         for (i, (site, spec)) in self.mods.iter().enumerate() {
             for (other_site, other) in &self.mods[i + 1..] {
                 if site != other_site {
@@ -458,14 +502,11 @@ impl Peptide {
                 }
                 let mixed = spec.element_comp()?.is_some() != other.element_comp()?.is_some();
                 if mixed {
-                    anyhow::bail!(
-                        "site {site:?} of {} carries both a composition-routed modification and \
-                         a mass-routed delta ([{}] and [{}]); a single site has one encoder \
-                         route and therefore cannot carry one of each",
-                        self.modified_sequence(),
-                        spec.render(),
-                        other.render()
-                    );
+                    return Err(PeptideError::MixedRoutes {
+                        site: *site,
+                        peptide: self.modified_sequence(),
+                        modifications: [spec.render(), other.render()],
+                    });
                 }
             }
         }
@@ -479,11 +520,11 @@ impl Peptide {
     /// Refuses the same mixed-spec sites [`Peptide::validate_mod_specs`] describes: a peptide
     /// the tokenizer cannot encode must not be quietly mass-computable here either, or a
     /// library row would carry m/z values for a molecule no model input ever described.
-    pub fn residue_masses(&self) -> anyhow::Result<Vec<f64>> {
+    pub fn residue_masses(&self) -> Result<Vec<f64>, PeptideError> {
         self.validate_mod_specs()?;
         let mut rm = chem::residue_masses(self.sequence.as_bytes())?;
         if rm.is_empty() {
-            anyhow::bail!("empty peptide has no residue masses");
+            return Err(PeptideError::Empty);
         }
         for (site, spec) in &self.mods {
             rm[self.site_residue(*site)?] += spec.delta_mass()?;
@@ -514,19 +555,20 @@ impl Peptide {
     ///
     /// On an unsupported residue, a modification without a composition, or a residue whose
     /// modifications would take its atom count below zero.
-    pub fn label_counts(&self, label: IsotopeLabel) -> anyhow::Result<Vec<i32>> {
+    pub fn label_counts(&self, label: IsotopeLabel) -> Result<Vec<i32>, PeptideError> {
         let element = crate::composition::ELEMENTS
             .iter()
             .position(|symbol| *symbol == label.element())
             .expect("every label's element is in the model basis");
         let mut counts = Vec::with_capacity(self.sequence.len());
         for aa in self.sequence.bytes() {
-            let composition = chem::residue_element_comp(aa)
-                .ok_or_else(|| anyhow::anyhow!("unsupported residue {:?}", aa as char))?;
+            let composition = chem::residue_element_comp(aa).ok_or(UnsupportedResidue {
+                residue: char::from(aa),
+            })?;
             counts.push(i32::from(composition[element]));
         }
         if counts.is_empty() {
-            anyhow::bail!("empty peptide has no residues to label");
+            return Err(PeptideError::Empty);
         }
         let (n_term, c_term) = label.terminal_counts();
         counts[0] += n_term;
@@ -535,22 +577,22 @@ impl Peptide {
         for (site, spec) in &self.mods {
             counts[self.site_residue(*site)?] += spec.element_count(label.element())?;
         }
-        if let Some(index) = counts.iter().position(|count| *count < 0) {
-            anyhow::bail!(
-                "residue {index} of {} has {} {} atoms after its modifications",
-                self.modified_sequence(),
-                counts[index],
-                label.element()
-            );
+        if let Some(residue) = counts.iter().position(|count| *count < 0) {
+            return Err(PeptideError::NegativeAtoms {
+                residue,
+                peptide: self.modified_sequence(),
+                element: label.element(),
+                count: counts[residue],
+            });
         }
         Ok(counts)
     }
 
     /// The residue a site's mass folds onto: terminal modifications onto the boundary residues.
-    fn site_residue(&self, site: Site) -> anyhow::Result<usize> {
+    fn site_residue(&self, site: Site) -> Result<usize, PeptideError> {
         let length = self.sequence.len();
         if length == 0 {
-            anyhow::bail!("empty peptide has no residues");
+            return Err(PeptideError::Empty);
         }
         match site {
             Site::NTerm => Ok(0),
@@ -559,17 +601,17 @@ impl Peptide {
                 if index < length {
                     Ok(index)
                 } else {
-                    anyhow::bail!("mod site {index} out of range for length {length}")
+                    Err(PeptideError::SiteOutOfRange { index, length })
                 }
             }
         }
     }
 
-    pub fn mono_mass(&self) -> anyhow::Result<f64> {
+    pub fn mono_mass(&self) -> Result<f64, PeptideError> {
         Ok(chem::mono_mass(&self.residue_masses()?))
     }
 
-    pub fn precursor_mz(&self, charge: i64) -> anyhow::Result<f64> {
+    pub fn precursor_mz(&self, charge: i64) -> Result<f64, PeptideError> {
         Ok((self.mono_mass()? + charge as f64 * chem::PROTON) / charge as f64)
     }
 
@@ -608,7 +650,7 @@ impl Peptide {
     /// Parse the strict public modification language. Legacy named modifications remain
     /// constructible through `Peptide::new` for prepared training data, but are not accepted
     /// as user input.
-    pub fn parse(s: &str) -> anyhow::Result<Self> {
+    pub fn parse(s: &str) -> Result<Self, ProformaError> {
         crate::proforma::parse_peptide(s)
     }
 }
@@ -616,6 +658,7 @@ impl Peptide {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proforma::NotationError;
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
 
@@ -1039,8 +1082,14 @@ mod tests {
         ] {
             assert!(Peptide::parse(input).is_err(), "{input} parsed");
         }
-        let error = format!("{:#}", Peptide::parse("<13N>PEPTIDEK").unwrap_err());
-        assert!(error.contains("unsupported global label <13N>"), "{error}");
+        let label = "13N".to_string();
+        assert_eq!(
+            Peptide::parse("<13N>PEPTIDEK"),
+            Err(ProformaError::Peptide {
+                input: "<13N>PEPTIDEK".to_string(),
+                source: Box::new(NotationError::UnsupportedLabel { label }),
+            })
+        );
         // The same delta is fine without a label: only labelling needs its composition.
         assert!(Peptide::parse("PEPT[+79.966331]IDEK").is_ok());
     }

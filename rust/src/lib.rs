@@ -20,8 +20,8 @@ use msspeculator_core::peptide::{ModSpec, Peptide as CorePeptide, Site};
 use msspeculator_core::split as speclib_split;
 use msspeculator_core::{bucket, irt, proforma, speclib, tokenize, unimod, Artifact};
 
-fn to_pyerr(e: anyhow::Error) -> PyErr {
-    pyo3::exceptions::PyValueError::new_err(e.to_string())
+fn to_pyerr(e: impl Into<anyhow::Error>) -> PyErr {
+    pyo3::exceptions::PyValueError::new_err(format!("{:#}", e.into()))
 }
 
 /// Python-side `site` is `int | "n" | "c"`.
@@ -222,9 +222,8 @@ fn unimod_title(accession: u32) -> Option<String> {
 /// Mass delta in Daltons for one unbracketed ProForma descriptor, e.g. `"UNIMOD:35"`.
 #[pyfunction]
 fn mod_delta(descriptor: &str) -> PyResult<f64> {
-    proforma::parse_descriptor(descriptor)
-        .and_then(|spec| spec.delta_mass())
-        .map_err(to_pyerr)
+    let spec = proforma::parse_descriptor(descriptor).map_err(to_pyerr)?;
+    spec.delta_mass().map_err(to_pyerr)
 }
 
 /// 6-element composition delta for one unbracketed ProForma descriptor, in
@@ -286,7 +285,7 @@ fn collate_prepared<'py>(
     let peptides = proforma
         .iter()
         .map(|sequence| proforma::parse_peptide(sequence))
-        .collect::<anyhow::Result<Vec<_>>>()
+        .collect::<Result<Vec<_>, _>>()
         .map_err(to_pyerr)?;
     let a = tokenize::collate(&peptides, &charges).map_err(to_pyerr)?;
     let d = PyDict::new_bound(py);

@@ -9,11 +9,38 @@
 //! chemistry constant is ever hand-typed.
 
 use std::collections::HashMap;
+use std::num::ParseIntError;
 
 /// The frozen model-input basis. Changing this changes the student's input contract and
 /// invalidates every checkpoint. It is not a list that grows casually.
 pub const ELEMENTS: [&str; 6] = ["C", "H", "N", "O", "S", "P"];
 pub const N_ELEMENTS: usize = ELEMENTS.len();
+
+/// Why a composition term in UNIMOD's notation cannot be read.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CompositionParseError {
+    #[error("malformed composition term {term:?}: missing ')'")]
+    Unclosed { term: String },
+    #[error("malformed composition term {term:?}: bad count")]
+    Count { term: String, source: ParseIntError },
+    #[error("malformed composition term {term:?}: empty symbol")]
+    EmptySymbol { term: String },
+}
+
+/// Why a composition has no mass, or no place in the model's basis.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CompositionError {
+    #[error("no monoisotopic mass for nuclide {nuclide:?}")]
+    NoNuclideMass { nuclide: String },
+    #[error(
+        "element {:?} (from {nuclide:?}) is outside the model's {ELEMENTS:?} basis; this \
+         modification cannot be encoded",
+        parent_element(.nuclide)
+    )]
+    OutsideBasis { nuclide: String },
+    #[error("element count {count} for {element:?} exceeds i8")]
+    CountTooLarge { element: &'static str, count: i32 },
+}
 
 /// Fold an isotope symbol onto its parent element. UNIMOD writes isotopes as
 /// `<digits><Element>` without exception, so this is a prefix strip rather than a table.
@@ -30,23 +57,30 @@ pub struct AtomicComposition {
 impl AtomicComposition {
     /// Parse UNIMOD's composition notation: space-separated `Sym` or `Sym(count)` terms,
     /// e.g. `"H(20) C(8) 13C(4) N 15N O(2)"`. A bare symbol means count 1.
-    pub fn parse(s: &str) -> anyhow::Result<Self> {
+    pub fn parse(s: &str) -> Result<Self, CompositionParseError> {
         let mut counts = Vec::new();
         for term in s.split_whitespace() {
             let (sym, n) = match term.split_once('(') {
                 None => (term, 1),
                 Some((sym, rest)) => {
-                    let digits = rest.strip_suffix(')').ok_or_else(|| {
-                        anyhow::anyhow!("malformed composition term {term:?}: missing ')'")
-                    })?;
-                    let n: i32 = digits.parse().map_err(|_| {
-                        anyhow::anyhow!("malformed composition term {term:?}: bad count")
-                    })?;
+                    let digits =
+                        rest.strip_suffix(')')
+                            .ok_or_else(|| CompositionParseError::Unclosed {
+                                term: term.to_string(),
+                            })?;
+                    let n: i32 = digits
+                        .parse()
+                        .map_err(|source| CompositionParseError::Count {
+                            term: term.to_string(),
+                            source,
+                        })?;
                     (sym, n)
                 }
             };
             if sym.is_empty() {
-                anyhow::bail!("malformed composition term {term:?}: empty symbol");
+                return Err(CompositionParseError::EmptySymbol {
+                    term: term.to_string(),
+                });
             }
             counts.push((sym.to_string(), n));
         }
@@ -54,7 +88,7 @@ impl AtomicComposition {
     }
 
     /// Exact monoisotopic mass. Errors (rather than skipping) on a nuclide the table lacks.
-    pub fn mono_mass(&self, masses: &HashMap<String, f64>) -> anyhow::Result<f64> {
+    pub fn mono_mass(&self, masses: &HashMap<String, f64>) -> Result<f64, CompositionError> {
         let mut total = 0.0;
         for (sym, n) in &self.counts {
             let m = match masses.get(sym) {
@@ -74,9 +108,9 @@ impl AtomicComposition {
                             parent_mass
                         }
                         _ => {
-                            return Err(anyhow::anyhow!(
-                                "no monoisotopic mass for nuclide {sym:?}"
-                            ));
+                            return Err(CompositionError::NoNuclideMass {
+                                nuclide: sym.clone(),
+                            });
                         }
                     }
                 }
@@ -90,22 +124,22 @@ impl AtomicComposition {
     ///
     /// Errors on any element outside the basis. Zero-filling instead would understate the
     /// modification in a model input. A silent wrong answer is worse than no answer.
-    pub fn element_comp(&self) -> anyhow::Result<[i8; N_ELEMENTS]> {
+    pub fn element_comp(&self) -> Result<[i8; N_ELEMENTS], CompositionError> {
         let mut out = [0i32; N_ELEMENTS];
         for (sym, n) in &self.counts {
             let parent = parent_element(sym);
             let idx = ELEMENTS.iter().position(|e| *e == parent).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "element {parent:?} (from {sym:?}) is outside the model's \
-                     {ELEMENTS:?} basis; this modification cannot be encoded"
-                )
+                CompositionError::OutsideBasis {
+                    nuclide: sym.clone(),
+                }
             })?;
             out[idx] += n;
         }
         let mut packed = [0i8; N_ELEMENTS];
         for (i, v) in out.iter().enumerate() {
-            packed[i] = i8::try_from(*v).map_err(|_| {
-                anyhow::anyhow!("element count {v} for {:?} exceeds i8", ELEMENTS[i])
+            packed[i] = i8::try_from(*v).map_err(|_| CompositionError::CountTooLarge {
+                element: ELEMENTS[i],
+                count: *v,
             })?;
         }
         Ok(packed)
@@ -172,20 +206,20 @@ mod tests {
     #[test]
     fn out_of_basis_element_errors_naming_it() {
         let c = AtomicComposition::parse("Se C(2)").unwrap();
-        let err = c.element_comp().unwrap_err().to_string();
-        assert!(
-            err.contains("Se"),
-            "error must name the element, got: {err}"
+        let nuclide = "Se".to_string();
+        assert_eq!(
+            c.element_comp(),
+            Err(CompositionError::OutsideBasis { nuclide })
         );
     }
 
     #[test]
     fn unknown_nuclide_mass_errors_naming_it() {
         let c = AtomicComposition::parse("Xx(2)").unwrap();
-        let err = c.mono_mass(&masses()).unwrap_err().to_string();
-        assert!(
-            err.contains("Xx"),
-            "error must name the nuclide, got: {err}"
+        let nuclide = "Xx".to_string();
+        assert_eq!(
+            c.mono_mass(&masses()),
+            Err(CompositionError::NoNuclideMass { nuclide })
         );
     }
 

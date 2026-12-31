@@ -21,12 +21,11 @@ pub mod split;
 pub mod tokenize;
 pub mod unimod;
 
-use anyhow::Result;
 use ndarray::Array1;
 
 pub use artifact::Artifact;
 pub use builtin::{digest_file, load_source, BuiltinModel, LoadedModel, ModelSource};
-pub use model::Predictor;
+pub use model::{ContextError, PredictError, Predictor};
 
 /// Struct-of-arrays fragment table (parallel columns), filtered to `rel >= min_intensity`.
 pub struct Fragments {
@@ -82,7 +81,7 @@ impl PreparedContext {
         art: &Artifact,
         ms_context: Option<&MsContext>,
         chrom_context: Option<&str>,
-    ) -> Result<Self> {
+    ) -> Result<Self, ContextError> {
         let predictor = Predictor::new(art);
         // Both arms end at the same projection: a fitted row lives in the space the encoder
         // produces, so it has to reach the heads the way an encoded context does.
@@ -130,7 +129,7 @@ pub fn predict(
     ms_context: Option<&MsContext>,
     chrom_context: Option<&str>,
     min_intensity: f64,
-) -> Result<Prediction> {
+) -> Result<Prediction, PredictError> {
     // `peptide` is a modified sequence, not a bare one: parsing is what puts the mods on the
     // sites the runtime will encode. An unparseable string is an error, never a bare fallback.
     let pep = peptide::Peptide::parse(peptide)?;
@@ -147,7 +146,7 @@ pub fn predict_peptide(
     ms_context: Option<&MsContext>,
     chrom_context: Option<&str>,
     min_intensity: f64,
-) -> Result<Prediction> {
+) -> Result<Prediction, PredictError> {
     let context = PreparedContext::new(art, ms_context, chrom_context)?;
     predict_peptide_prepared(art, pep, charge, &context, min_intensity)
 }
@@ -159,7 +158,7 @@ pub fn predict_peptide_prepared(
     charge: i64,
     context: &PreparedContext,
     min_intensity: f64,
-) -> Result<Prediction> {
+) -> Result<Prediction, PredictError> {
     let mut predictions =
         predict_peptide_charges_prepared(art, pep, &[charge], context, min_intensity)?;
     Ok(predictions
@@ -174,7 +173,7 @@ pub fn predict_peptide_charges_prepared(
     charges: &[i64],
     context: &PreparedContext,
     min_intensity: f64,
-) -> Result<Vec<Prediction>> {
+) -> Result<Vec<Prediction>, PredictError> {
     if charges.is_empty() {
         return Ok(Vec::new());
     }
@@ -233,7 +232,7 @@ pub fn predict_precursors(
     precursors: &[Precursor<'_>],
     context: &PreparedContext,
     min_intensity: f64,
-) -> Result<Vec<Prediction>> {
+) -> Result<Vec<Prediction>, PredictError> {
     let Some(first) = precursors.first() else {
         return Ok(Vec::new());
     };
@@ -242,7 +241,7 @@ pub fn predict_precursors(
         .iter()
         .any(|precursor| precursor.peptide.sequence.len() != seq_len)
     {
-        anyhow::bail!("batch prediction requires peptides of one shared length");
+        return Err(PredictError::MixedLengths);
     }
     // Runs of one peptidoform collapse to one encoder row, which each precursor names by index.
     let mut peptides: Vec<&peptide::Peptide> = Vec::with_capacity(precursors.len());
@@ -263,7 +262,7 @@ pub fn predict_precursors(
     let residue_masses = peptides
         .iter()
         .map(|peptide| peptide.residue_masses())
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>, _>>()?;
     let fragment_mz = residue_masses
         .iter()
         .map(|rm| chem::fragment_mz_matrix(rm))
@@ -445,7 +444,8 @@ mod tests {
                 charge: 2,
             },
         ];
-        assert!(predict_precursors(&artifact, &precursors, &context, 0.01).is_err());
+        let refused = predict_precursors(&artifact, &precursors, &context, 0.01);
+        assert!(matches!(refused, Err(PredictError::MixedLengths)));
         assert!(predict_precursors(&artifact, &[], &context, 0.01)
             .unwrap()
             .is_empty());

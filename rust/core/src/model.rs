@@ -6,13 +6,75 @@
 //! features; `chrom_context` shifts the RT head; CCS takes no context.
 
 use std::borrow::Borrow;
+use std::collections::HashMap;
 
-use anyhow::{anyhow, Result};
 use ndarray::{s, Array1, Array2, Array3, ArrayBase, ArrayView1, Data, Ix1, Ix2};
 
-use crate::artifact::Artifact;
-use crate::peptide::Peptide;
+use crate::artifact::{Artifact, LimitError, TensorError};
+use crate::peptide::{Peptide, PeptideError};
+use crate::proforma::ProformaError;
 use crate::tokenize::{self, CTERM_IDX, FRAG_OFFSET, NTERM_IDX};
+
+/// Why a requested acquisition or chromatography context cannot be applied.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ContextError {
+    #[error("artifact has no acquisition encoder")]
+    NoAcquisitionEncoder,
+    #[error("artifact names no acquisition setups")]
+    NoSetups,
+    #[error("unknown --ms-context {name:?}; known: {known:?}")]
+    UnknownMsContext { name: String, known: Vec<String> },
+    #[error("artifact has no dataset index")]
+    NoDatasets,
+    #[error("unknown --chrom-context {name:?}; known: {known:?}")]
+    UnknownChromContext { name: String, known: Vec<String> },
+    #[error(transparent)]
+    Tensor(#[from] TensorError),
+}
+
+/// Why a prediction cannot be made.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum PredictError {
+    #[error(transparent)]
+    Sequence(#[from] ProformaError),
+    #[error(transparent)]
+    Peptide(#[from] PeptideError),
+    #[error(transparent)]
+    Limit(#[from] LimitError),
+    #[error(transparent)]
+    Context(#[from] ContextError),
+    #[error("cannot encode an empty peptide batch")]
+    EmptyBatch,
+    #[error("batch prediction requires peptides of one shared length")]
+    MixedLengths,
+    #[error(transparent)]
+    Tensor(#[from] TensorError),
+}
+
+/// Why reshaping an array built here cannot fail.
+const SAME_SIZE: &str = "both shapes hold the same number of values";
+
+/// Split what `weight` projected back into peptides and tokens.
+fn into_batch(
+    projected: Array2<f32>,
+    shape: (usize, usize, usize),
+    weight: &str,
+) -> Result<Array3<f32>, TensorError> {
+    let width = projected.ncols();
+    projected
+        .into_shape_with_order(shape)
+        .map_err(|_| TensorError::Width {
+            tensor: weight.to_string(),
+            width,
+            expected: shape.2,
+        })
+}
+
+fn known_names(index: &HashMap<String, i64>) -> Vec<String> {
+    let mut names: Vec<String> = index.keys().cloned().collect();
+    names.sort_unstable();
+    names
+}
 
 fn gelu(x: f32) -> f32 {
     let xf = x as f64;
@@ -155,7 +217,7 @@ impl<'a> Predictor<'a> {
     }
 
     /// Multi-head self-attention for one layer (dense, no mask).
-    fn mha(&self, x: &Array2<f32>, l: usize) -> Result<Array2<f32>> {
+    fn mha(&self, x: &Array2<f32>, l: usize) -> Result<Array2<f32>, TensorError> {
         let d = self.cfg().d_model;
         let h = self.cfg().n_heads;
         let dk = d / h;
@@ -186,7 +248,7 @@ impl<'a> Predictor<'a> {
         Ok(linear(&ctx, &out_w, &out_b))
     }
 
-    fn layer(&self, x: Array2<f32>, l: usize) -> Result<Array2<f32>> {
+    fn layer(&self, x: Array2<f32>, l: usize) -> Result<Array2<f32>, TensorError> {
         let p = format!("model.backbone.net.layers.{l}");
         let act = self.cfg().activation.clone();
         // Post-LN block: x = LN(x + MHA(x)); x = LN(x + FFN(x)).
@@ -217,7 +279,7 @@ impl<'a> Predictor<'a> {
 
     /// Batched projection/FFN path for same-length peptides. Attention remains isolated per
     /// peptide, but all dense projections operate on `(batch * tokens)` rows in one GEMM.
-    fn mha_batch(&self, x: &Array3<f32>, l: usize) -> Result<Array3<f32>> {
+    fn mha_batch(&self, x: &Array3<f32>, l: usize) -> Result<Array3<f32>, TensorError> {
         let (batch, t, d) = x.dim();
         let h = self.cfg().n_heads;
         let dk = d / h;
@@ -225,14 +287,14 @@ impl<'a> Predictor<'a> {
         let flat = x
             .view()
             .into_shape_with_order((batch * t, d))
-            .map_err(|e| anyhow!("flattening attention batch: {e}"))?;
+            .expect(SAME_SIZE);
+        let in_weight = format!("{p}.self_attn.in_proj_weight");
         let qkv = linear(
             &flat,
-            &self.art.get2(&format!("{p}.self_attn.in_proj_weight"))?,
+            &self.art.get2(&in_weight)?,
             &self.art.get1(&format!("{p}.self_attn.in_proj_bias"))?,
-        )
-        .into_shape_with_order((batch, t, 3 * d))
-        .map_err(|e| anyhow!("reshaping batched qkv: {e}"))?;
+        );
+        let qkv = into_batch(qkv, (batch, t, 3 * d), &in_weight)?;
 
         let scale = 1.0 / (dk as f32).sqrt();
         let mut ctx = Array3::<f32>::zeros((batch, t, d));
@@ -251,17 +313,17 @@ impl<'a> Predictor<'a> {
         let ctx_flat = ctx
             .view()
             .into_shape_with_order((batch * t, d))
-            .map_err(|e| anyhow!("flattening batched attention output: {e}"))?;
-        linear(
+            .expect(SAME_SIZE);
+        let out_weight = format!("{p}.self_attn.out_proj.weight");
+        let out = linear(
             &ctx_flat,
-            &self.art.get2(&format!("{p}.self_attn.out_proj.weight"))?,
+            &self.art.get2(&out_weight)?,
             &self.art.get1(&format!("{p}.self_attn.out_proj.bias"))?,
-        )
-        .into_shape_with_order((batch, t, d))
-        .map_err(|e| anyhow!("reshaping batched attention output: {e}"))
+        );
+        into_batch(out, (batch, t, d), &out_weight)
     }
 
-    fn layer_batch(&self, x: Array3<f32>, l: usize) -> Result<Array3<f32>> {
+    fn layer_batch(&self, x: Array3<f32>, l: usize) -> Result<Array3<f32>, TensorError> {
         let (batch, t, d) = x.dim();
         let p = format!("model.backbone.net.layers.{l}");
         let act = self.cfg().activation.clone();
@@ -270,46 +332,46 @@ impl<'a> Predictor<'a> {
         let residual_flat = residual
             .view()
             .into_shape_with_order((batch * t, d))
-            .map_err(|e| anyhow!("flattening norm1 batch: {e}"))?;
+            .expect(SAME_SIZE);
         let x = layernorm(
             &residual_flat,
             &self.art.get1(&format!("{p}.norm1.weight"))?,
             &self.art.get1(&format!("{p}.norm1.bias"))?,
         )
         .into_shape_with_order((batch, t, d))
-        .map_err(|e| anyhow!("reshaping norm1 batch: {e}"))?;
+        .expect(SAME_SIZE);
         let x_flat = x
             .view()
             .into_shape_with_order((batch * t, d))
-            .map_err(|e| anyhow!("flattening FFN batch: {e}"))?;
+            .expect(SAME_SIZE);
         let mut l1 = linear(
             &x_flat,
             &self.art.get2(&format!("{p}.linear1.weight"))?,
             &self.art.get1(&format!("{p}.linear1.bias"))?,
         );
         l1.mapv_inplace(|v| act_scalar(v, &act));
+        let ff_weight = format!("{p}.linear2.weight");
         let ff = linear(
             &l1,
-            &self.art.get2(&format!("{p}.linear2.weight"))?,
+            &self.art.get2(&ff_weight)?,
             &self.art.get1(&format!("{p}.linear2.bias"))?,
-        )
-        .into_shape_with_order((batch, t, d))
-        .map_err(|e| anyhow!("reshaping FFN batch: {e}"))?;
+        );
+        let ff = into_batch(ff, (batch, t, d), &ff_weight)?;
         let residual = &x + &ff;
         let residual_flat = residual
             .view()
             .into_shape_with_order((batch * t, d))
-            .map_err(|e| anyhow!("flattening norm2 batch: {e}"))?;
-        layernorm(
+            .expect(SAME_SIZE);
+        let out = layernorm(
             &residual_flat,
             &self.art.get1(&format!("{p}.norm2.weight"))?,
             &self.art.get1(&format!("{p}.norm2.bias"))?,
         )
-        .into_shape_with_order((batch, t, d))
-        .map_err(|e| anyhow!("reshaping norm2 batch: {e}"))
+        .into_shape_with_order((batch, t, d));
+        Ok(out.expect(SAME_SIZE))
     }
 
-    fn head(&self, x: &Array2<f32>, prefix: &str) -> Result<Array2<f32>> {
+    fn head(&self, x: &Array2<f32>, prefix: &str) -> Result<Array2<f32>, TensorError> {
         let act = self.cfg().activation.clone();
         let mut h0 = linear(
             x,
@@ -332,13 +394,13 @@ impl<'a> Predictor<'a> {
         detector: &str,
         fragmentation: &str,
         energy: Option<f32>,
-    ) -> Result<Array1<f32>> {
+    ) -> Result<Array1<f32>, ContextError> {
         let vocab = self
             .art
             .meta
             .vocab
             .as_ref()
-            .ok_or_else(|| anyhow!("artifact has no acquisition encoder"))?;
+            .ok_or(ContextError::NoAcquisitionEncoder)?;
         let idx = |list: &[String], name: &str| list.iter().position(|n| n == name).unwrap_or(0);
         let inst = self.art.get2("enc.inst_emb.weight")?;
         let det = self.art.get2("enc.det_emb.weight")?;
@@ -374,9 +436,9 @@ impl<'a> Predictor<'a> {
         detector: &str,
         fragmentation: &str,
         energy: Option<f32>,
-    ) -> Result<Array1<f32>> {
+    ) -> Result<Array1<f32>, ContextError> {
         let ctx = self.encode_ms_context(instrument, detector, fragmentation, energy)?;
-        self.context_shift(ctx.view())
+        Ok(self.context_shift(ctx.view())?)
     }
 
     /// Project any acquisition context vector into the additive fragment-feature shift.
@@ -385,7 +447,7 @@ impl<'a> Predictor<'a> {
     /// behind it. It is a vector in the same space, optimized directly, and it has to reach the
     /// heads through exactly the projection a factor-derived context uses or the fit would be
     /// optimizing against a different model than inference runs.
-    pub fn context_shift(&self, context: ArrayView1<'_, f32>) -> Result<Array1<f32>> {
+    pub fn context_shift(&self, context: ArrayView1<'_, f32>) -> Result<Array1<f32>, TensorError> {
         Ok(linear1(
             &context.to_owned(),
             &self.art.get2("model.ms_to_frag.weight")?,
@@ -395,7 +457,7 @@ impl<'a> Predictor<'a> {
 
     /// The shift when no acquisition context is given: that of the zero vector, which is not
     /// zero once `ms_to_frag.bias` has trained. `None` for a model without context.
-    pub fn blank_context_shift(&self) -> Result<Option<Array1<f32>>> {
+    pub fn blank_context_shift(&self) -> Result<Option<Array1<f32>>, TensorError> {
         match self.cfg().context_dim {
             0 => Ok(None),
             dim => self.context_shift(Array1::zeros(dim).view()).map(Some),
@@ -407,16 +469,19 @@ impl<'a> Predictor<'a> {
     /// The alternative to [`Self::encode_ms_context`], not a variant of it: a published library
     /// records no instrument and no collision energy, so there are no factors to compose and
     /// the setup's offset from the base model is a row fitted directly against its spectra.
-    pub fn named_ms_context(&self, setup: &str) -> Result<Array1<f32>> {
+    pub fn named_ms_context(&self, setup: &str) -> Result<Array1<f32>, ContextError> {
         let index = self
             .art
             .meta
             .ms_context_index
             .as_ref()
-            .ok_or_else(|| anyhow!("artifact names no acquisition setups"))?;
+            .ok_or(ContextError::NoSetups)?;
         let row = *index
             .get(setup)
-            .ok_or_else(|| anyhow!("unknown --ms-context {setup:?}; known: {index:?}"))?;
+            .ok_or_else(|| ContextError::UnknownMsContext {
+                name: setup.to_string(),
+                known: known_names(index),
+            })?;
         Ok(self
             .art
             .get2("enc.setup_emb.weight")?
@@ -424,27 +489,32 @@ impl<'a> Predictor<'a> {
             .to_owned())
     }
 
-    /// chrom_context for a named dataset (ChromRunbook row lookup).
-    pub fn chrom_context(&self, dataset: &str) -> Result<Array1<f32>> {
+    /// The ChromRunbook row of a named dataset.
+    fn dataset_row(&self, dataset: &str) -> Result<usize, ContextError> {
         let index = self
             .art
             .meta
             .dataset_index
             .as_ref()
-            .ok_or_else(|| anyhow!("artifact has no dataset index"))?;
-        let row = *index
-            .get(dataset)
-            .ok_or_else(|| anyhow!("unknown --chrom-context {dataset:?}; known: {index:?}"))?;
-        Ok(self
-            .art
-            .get2("runbook.emb.weight")?
-            .row(row as usize)
-            .to_owned())
+            .ok_or(ContextError::NoDatasets)?;
+        match index.get(dataset) {
+            Some(row) => Ok(*row as usize),
+            None => Err(ContextError::UnknownChromContext {
+                name: dataset.to_string(),
+                known: known_names(index),
+            }),
+        }
+    }
+
+    /// chrom_context for a named dataset (ChromRunbook row lookup).
+    pub fn chrom_context(&self, dataset: &str) -> Result<Array1<f32>, ContextError> {
+        let row = self.dataset_row(dataset)?;
+        Ok(self.art.get2("runbook.emb.weight")?.row(row).to_owned())
     }
 
     /// Resolve chromatography context to the additive RT-feature shift. Like MS context, this
     /// depends only on the selected dataset and can be prepared once for a whole library.
-    pub fn chrom_context_shift(&self, dataset: &str) -> Result<Array1<f32>> {
+    pub fn chrom_context_shift(&self, dataset: &str) -> Result<Array1<f32>, ContextError> {
         let ctx = self.chrom_context(dataset)?;
         Ok(linear1(
             &ctx,
@@ -459,32 +529,23 @@ impl<'a> Predictor<'a> {
     /// rescale; this carries the part of a dataset's raw-RT relationship that is a global
     /// scale (gradient length, unit differences). Applied to the RT head's output in
     /// standardized space, before denormalization, exactly as torch does it.
-    pub fn chrom_affine(&self, dataset: &str) -> Result<(f32, f32)> {
-        let index = self
-            .art
-            .meta
-            .dataset_index
-            .as_ref()
-            .ok_or_else(|| anyhow!("artifact has no dataset index"))?;
-        let row = *index
-            .get(dataset)
-            .ok_or_else(|| anyhow!("unknown --chrom-context {dataset:?}; known: {index:?}"))?
-            as usize;
+    pub fn chrom_affine(&self, dataset: &str) -> Result<(f32, f32), ContextError> {
+        let row = self.dataset_row(dataset)?;
         let log_scale = self.art.get2("runbook.log_scale.weight")?[[row, 0]];
         let shift = self.art.get2("runbook.shift.weight")?[[row, 0]];
         Ok((log_scale.exp(), shift))
     }
 
     /// `comp_enc`: `Linear(N_ELEMENTS, d)` over the element-composition delta (C,H,N,O,S,P).
-    fn comp_vec(&self, comp: ndarray::ArrayView1<f32>) -> Result<Array1<f32>> {
+    fn comp_vec(&self, comp: ndarray::ArrayView1<f32>) -> Result<Array1<f32>, TensorError> {
         let w = self.art.get2("model.comp_enc.weight")?; // [d, N_ELEMENTS]
         let b = self.art.get1("model.comp_enc.bias")?; // [d]
         if w.ncols() != comp.len() {
-            return Err(anyhow!(
-                "comp_enc expects {} elements, got {}",
-                w.ncols(),
-                comp.len()
-            ));
+            return Err(TensorError::Width {
+                tensor: "model.comp_enc.weight".to_string(),
+                width: w.ncols(),
+                expected: comp.len(),
+            });
         }
         Ok(linear1(&comp.to_owned(), &w, &b))
     }
@@ -495,7 +556,7 @@ impl<'a> Predictor<'a> {
     /// The frequency ladder is read from the artifact buffer (`mass_enc.0.freq`) rather than
     /// recomputed from WAVELENGTH_MIN/MAX here: a reconstructed ladder would be free to drift
     /// away from the torch one, and the two runtimes would disagree silently.
-    fn mass_vec(&self, mass: f32) -> Result<Array1<f32>> {
+    fn mass_vec(&self, mass: f32) -> Result<Array1<f32>, TensorError> {
         let freq = self.art.get1("model.mass_enc.0.freq")?; // [k]
         let k = freq.len();
         let mut feat = Array1::<f32>::zeros(2 * k);
@@ -519,7 +580,7 @@ impl<'a> Predictor<'a> {
     }
 
     /// Encode one modified peptide through the shared transformer trunk.
-    pub fn encode(&self, pep: &Peptide) -> Result<EncodedPeptide> {
+    pub fn encode(&self, pep: &Peptide) -> Result<EncodedPeptide, PredictError> {
         let cfg = self.cfg();
         let d = cfg.d_model;
         let seq = pep.sequence.as_bytes();
@@ -591,16 +652,17 @@ impl<'a> Predictor<'a> {
     /// Encode a non-empty batch whose peptides all have the same residue length.
     ///
     /// Takes owned or borrowed peptides alike, so a caller holding references need not clone them.
-    pub fn encode_batch<P: Borrow<Peptide>>(&self, peptides: &[P]) -> Result<EncodedPeptideBatch> {
+    pub fn encode_batch<P: Borrow<Peptide>>(
+        &self,
+        peptides: &[P],
+    ) -> Result<EncodedPeptideBatch, PredictError> {
         let peptides: Vec<&Peptide> = peptides.iter().map(Borrow::<Peptide>::borrow).collect();
-        let first = peptides
-            .first()
-            .ok_or_else(|| anyhow!("cannot encode an empty peptide batch"))?;
+        let first = peptides.first().ok_or(PredictError::EmptyBatch)?;
         let seq_len = first.sequence.len();
         let cfg = self.cfg();
         cfg.check_length(seq_len)?;
         if peptides.iter().any(|pep| pep.sequence.len() != seq_len) {
-            return Err(anyhow!("encode_batch requires one shared peptide length"));
+            return Err(PredictError::MixedLengths);
         }
         let batch = peptides.len();
         let t = seq_len + 2;
@@ -665,7 +727,7 @@ impl<'a> Predictor<'a> {
         encoded: &EncodedPeptide,
         charge: i64,
         ms_shift: Option<&Array1<f32>>,
-    ) -> Result<(Array2<f32>, f32)> {
+    ) -> Result<(Array2<f32>, f32), PredictError> {
         let mut outputs = self.predict_charges(encoded, &[charge], ms_shift)?;
         Ok(outputs
             .pop()
@@ -679,7 +741,7 @@ impl<'a> Predictor<'a> {
         encoded: &EncodedPeptide,
         charges: &[i64],
         ms_shift: Option<&Array1<f32>>,
-    ) -> Result<Vec<(Array2<f32>, f32)>> {
+    ) -> Result<Vec<(Array2<f32>, f32)>, PredictError> {
         if charges.is_empty() {
             return Ok(Vec::new());
         }
@@ -735,12 +797,16 @@ impl<'a> Predictor<'a> {
     ///
     /// Each precursor names its peptide by row in `encoded`, so a peptide is encoded once
     /// however many of its charges are requested, and a charge nobody requested is never run.
+    ///
+    /// # Panics
+    ///
+    /// When a precursor names a row `encoded` does not have.
     pub fn predict_batch_precursors(
         &self,
         encoded: &EncodedPeptideBatch,
         precursors: &[BatchPrecursor],
         ms_shift: Option<&Array1<f32>>,
-    ) -> Result<Vec<(Array2<f32>, f32)>> {
+    ) -> Result<Vec<(Array2<f32>, f32)>, PredictError> {
         let (batch, frag_pos, d) = encoded.frag.dim();
         if precursors.is_empty() {
             return Ok(Vec::new());
@@ -752,11 +818,10 @@ impl<'a> Predictor<'a> {
                 peptide_index,
                 charge,
             } = *precursor;
-            if peptide_index >= batch {
-                return Err(anyhow!(
-                    "precursor names peptide {peptide_index} of a batch of {batch}"
-                ));
-            }
+            assert!(
+                peptide_index < batch,
+                "precursor names peptide {peptide_index} of a batch of {batch}"
+            );
             // Before the charge indexes charge_emb, which has max_charge + 1 rows.
             cfg.check_charge(charge)?;
         }
@@ -801,7 +866,7 @@ impl<'a> Predictor<'a> {
         encoded: &EncodedPeptide,
         chrom_shift: Option<&Array1<f32>>,
         chrom_affine: Option<(f32, f32)>,
-    ) -> Result<f32> {
+    ) -> Result<f32, TensorError> {
         let mut rt_feat = encoded.pooled.clone();
         if let Some(shift) = chrom_shift {
             rt_feat = &rt_feat + shift;
@@ -826,7 +891,7 @@ impl<'a> Predictor<'a> {
         encoded: &EncodedPeptideBatch,
         chrom_shift: Option<&Array1<f32>>,
         chrom_affine: Option<(f32, f32)>,
-    ) -> Result<Array1<f32>> {
+    ) -> Result<Array1<f32>, TensorError> {
         let mut rt_feat = encoded.pooled.clone();
         if let Some(shift) = chrom_shift {
             for mut row in rt_feat.rows_mut() {
@@ -853,7 +918,7 @@ impl<'a> Predictor<'a> {
         ms_shift: Option<&Array1<f32>>,
         chrom_shift: Option<&Array1<f32>>,
         chrom_affine: Option<(f32, f32)>,
-    ) -> Result<(Array2<f32>, f32, f32)> {
+    ) -> Result<(Array2<f32>, f32, f32), PredictError> {
         let encoded = self.encode(pep)?;
         let (ms2, ccs) = self.predict_charge(&encoded, charge, ms_shift)?;
         let rt = self.predict_rt(&encoded, chrom_shift, chrom_affine)?;

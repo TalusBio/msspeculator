@@ -17,6 +17,13 @@ use crate::composition::AtomicComposition;
 const ELEMENTS_TSV: &str = include_str!("../data/elements.tsv");
 const UNIMOD_TSV: &str = include_str!("../data/unimod.tsv");
 
+/// An accession the vendored table does not have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("unknown UNIMOD accession {accession}")]
+pub struct UnknownAccession {
+    pub accession: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModEntry {
     pub accession: u32,
@@ -85,6 +92,11 @@ pub fn nuclide_masses() -> &'static HashMap<String, f64> {
 
 pub fn all_entries() -> &'static [ModEntry] {
     &tables().entries
+}
+
+/// [`by_accession`], for a caller that cannot go on without the entry.
+pub(crate) fn require(accession: u32) -> Result<&'static ModEntry, UnknownAccession> {
+    by_accession(accession).ok_or(UnknownAccession { accession })
 }
 
 pub fn by_accession(acc: u32) -> Option<&'static ModEntry> {

@@ -1,10 +1,9 @@
 //! Load a msspeculator `.safetensors` artifact: f32 tensors by name + the JSON metadata blob.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, Context, Result};
-use safetensors::SafeTensors;
+use safetensors::{SafeTensorError, SafeTensors};
 use serde::Deserialize;
 
 use crate::peptide::Peptide;
@@ -27,6 +26,96 @@ use crate::peptide::Peptide;
 /// published artifact to be re-exported to buy nothing.
 pub const FORMAT_VERSION: u32 = 3;
 
+/// Why some bytes are not an artifact this build reads.
+#[derive(Debug, thiserror::Error)]
+pub enum ArtifactFormatError {
+    #[error("reading the safetensors container")]
+    Container(#[from] SafeTensorError),
+    #[error("artifact has no __metadata__")]
+    NoMetadata,
+    #[error("__metadata__ missing 'msspeculator' key")]
+    NoModelKey,
+    #[error("reading msspeculator metadata")]
+    Metadata(#[from] serde_json::Error),
+    #[error(
+        "artifact format_version {found} is not supported (this build reads {FORMAT_VERSION}); \
+         v1 predates the composition mod encoding and v2 predates the per-dataset RT affine, so \
+         their tensors do not mean what this build expects. Re-export from a retrained checkpoint"
+    )]
+    FormatVersion { found: u32 },
+    #[error("only the transformer backbone is supported (got {found:?})")]
+    Backbone { found: String },
+    #[error("tensor {tensor} is not f32")]
+    NotF32 { tensor: String },
+}
+
+/// Why an artifact file cannot be loaded.
+#[derive(Debug, thiserror::Error)]
+pub enum ArtifactError {
+    #[error("reading {}", path.display())]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("loading {}", path.display())]
+    Format {
+        path: PathBuf,
+        source: ArtifactFormatError,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("writing {}", path.display())]
+pub struct ArtifactWriteError {
+    pub path: PathBuf,
+    pub source: SafeTensorError,
+}
+
+/// A tensor the model needs is not there, or not of the shape it is used with.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum TensorError {
+    #[error("missing tensor {tensor}")]
+    Missing { tensor: String },
+    #[error("tensor {tensor} is {shape:?}, expected {expected}-D")]
+    Rank {
+        tensor: String,
+        shape: Vec<usize>,
+        expected: usize,
+    },
+    #[error("tensor {tensor} is {width} wide, expected {expected}")]
+    Width {
+        tensor: String,
+        width: usize,
+        expected: usize,
+    },
+}
+
+/// The artifact's table of acquisition setups does not hold contexts of this width.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("setup table is {table:?}, which cannot hold a {context}-d context")]
+pub struct SetMsContextError {
+    pub table: Vec<usize>,
+    pub context: usize,
+}
+
+/// A length or charge outside what the model takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LimitError {
+    #[error("peptide length {residues} is out of range; this model takes 2..={max}")]
+    Length { residues: usize, max: usize },
+    #[error("charge {charge} is out of range; this model takes 1..={max}")]
+    Charge { charge: i64, max: usize },
+}
+
+/// A precursor outside what the model takes.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("cannot predict {peptide}/{charge}")]
+pub struct UnsupportedPrecursor {
+    pub peptide: String,
+    pub charge: i64,
+    pub source: LimitError,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Config {
     pub backbone: String,
@@ -48,25 +137,33 @@ impl Config {
     /// # Errors
     ///
     /// Naming the peptide and the limit it breaks.
-    pub fn check_precursor(&self, peptide: &Peptide, charge: i64) -> Result<()> {
+    pub fn check_precursor(
+        &self,
+        peptide: &Peptide,
+        charge: i64,
+    ) -> Result<(), UnsupportedPrecursor> {
         self.check_length(peptide.length())
             .and_then(|()| self.check_charge(charge))
-            .with_context(|| format!("cannot predict {}/{charge}", peptide.modified_sequence()))
+            .map_err(|source| UnsupportedPrecursor {
+                peptide: peptide.modified_sequence(),
+                charge,
+                source,
+            })
     }
 
     /// A fragment needs two residues; the terminal tokens take two of the `max_len` positions.
-    pub fn check_length(&self, residues: usize) -> Result<()> {
+    pub fn check_length(&self, residues: usize) -> Result<(), LimitError> {
         let max = self.max_len.saturating_sub(2);
         if !(2..=max).contains(&residues) {
-            bail!("peptide length {residues} is out of range; this model takes 2..={max}");
+            return Err(LimitError::Length { residues, max });
         }
         Ok(())
     }
 
-    pub fn check_charge(&self, charge: i64) -> Result<()> {
+    pub fn check_charge(&self, charge: i64) -> Result<(), LimitError> {
         let max = self.max_charge;
         if charge < 1 || charge as usize > max {
-            bail!("charge {charge} is out of range; this model takes 1..={max}");
+            return Err(LimitError::Charge { charge, max });
         }
         Ok(())
     }
@@ -144,65 +241,61 @@ impl safetensors::View for F32View<'_> {
     }
 }
 
-fn le_f32(bytes: &[u8]) -> Result<Vec<f32>> {
+/// The values of an f32 tensor, whose size safetensors has checked against its shape.
+fn le_f32(bytes: &[u8]) -> Vec<f32> {
     let (words, remainder) = bytes.as_chunks::<4>();
-    if !remainder.is_empty() {
-        return Err(anyhow!(
-            "f32 tensor has {} bytes, which is not divisible by 4",
-            bytes.len()
-        ));
-    }
-    Ok(words.iter().map(|b| f32::from_le_bytes(*b)).collect())
+    assert!(remainder.is_empty(), "{} bytes of f32", bytes.len());
+    words.iter().map(|b| f32::from_le_bytes(*b)).collect()
 }
 
 impl Artifact {
-    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        let buf = std::fs::read(path.as_ref())
-            .with_context(|| format!("reading {}", path.as_ref().display()))?;
-        Self::from_bytes(&buf)
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, ArtifactError> {
+        let path = path.as_ref();
+        let buf = std::fs::read(path).map_err(|source| ArtifactError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_bytes(&buf).map_err(|source| ArtifactError::Format {
+            path: path.to_path_buf(),
+            source,
+        })
     }
 
     /// Read an artifact already in memory, which is how a bundled one arrives: `include_bytes!`
     /// hands over a `&'static [u8]` that was never a file on the machine doing the reading.
-    pub fn from_bytes(buf: &[u8]) -> Result<Self> {
-        let (_, header) = SafeTensors::read_metadata(buf).context("parsing safetensors header")?;
+    pub fn from_bytes(buf: &[u8]) -> Result<Self, ArtifactFormatError> {
+        let (_, header) = SafeTensors::read_metadata(buf)?;
         let map = header
             .metadata()
             .as_ref()
-            .ok_or_else(|| anyhow!("artifact has no __metadata__"))?;
+            .ok_or(ArtifactFormatError::NoMetadata)?;
         let blob = map
             .get("msspeculator")
             .or_else(|| map.get("pepdistill"))
-            .ok_or_else(|| anyhow!("__metadata__ missing 'msspeculator' key"))?;
-        let raw_meta: serde_json::Value =
-            serde_json::from_str(blob).context("parsing msspeculator metadata JSON")?;
-        let meta: Meta =
-            serde_json::from_value(raw_meta.clone()).context("reading msspeculator metadata")?;
+            .ok_or(ArtifactFormatError::NoModelKey)?;
+        let raw_meta: serde_json::Value = serde_json::from_str(blob)?;
+        let meta: Meta = serde_json::from_value(raw_meta.clone())?;
         if meta.format_version != FORMAT_VERSION {
-            return Err(anyhow!(
-                "artifact format_version {} is not supported (this build reads {}); \
-                 v1 predates the composition mod encoding and v2 predates the per-dataset RT \
-                 affine, so their tensors do not mean what this build expects. Re-export from \
-                 a retrained checkpoint",
-                meta.format_version,
-                FORMAT_VERSION
-            ));
+            return Err(ArtifactFormatError::FormatVersion {
+                found: meta.format_version,
+            });
         }
         if meta.config.backbone != "transformer" {
-            return Err(anyhow!(
-                "only the transformer backbone is supported (got {:?})",
-                meta.config.backbone
-            ));
+            return Err(ArtifactFormatError::Backbone {
+                found: meta.config.backbone,
+            });
         }
 
-        let st = SafeTensors::deserialize(buf).context("deserializing tensors")?;
+        let st = SafeTensors::deserialize(buf)?;
         let mut tensors = HashMap::new();
         for name in st.names() {
-            let view = st.tensor(name)?;
+            let view = st.tensor(name).expect("the container lists this name");
             if view.dtype() != safetensors::Dtype::F32 {
-                return Err(anyhow!("tensor {name} is not f32"));
+                return Err(ArtifactFormatError::NotF32 {
+                    tensor: name.to_string(),
+                });
             }
-            let data = le_f32(view.data()).with_context(|| format!("decoding tensor {name}"))?;
+            let data = le_f32(view.data());
             tensors.insert(name.to_string(), (view.shape().to_vec(), data));
         }
         Ok(Self {
@@ -213,15 +306,20 @@ impl Artifact {
     }
 
     /// Write this artifact, tensors and metadata, to `path`.
-    pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ArtifactWriteError> {
         let views: Vec<(&String, F32View<'_>)> = self
             .tensors
             .iter()
             .map(|(name, (shape, data))| (name, F32View { shape, data }))
             .collect();
         let info = HashMap::from([("msspeculator".to_string(), self.raw_meta.to_string())]);
-        safetensors::serialize_to_file(views, Some(info), path.as_ref())
-            .with_context(|| format!("writing {}", path.as_ref().display()))
+        let path = path.as_ref();
+        safetensors::serialize_to_file(views, Some(info), path).map_err(|source| {
+            ArtifactWriteError {
+                path: path.to_path_buf(),
+                source,
+            }
+        })
     }
 
     /// Store `context` as the named acquisition setup `name` and return the row it occupies.
@@ -229,20 +327,20 @@ impl Artifact {
     /// A name already present is overwritten in place, so re-fitting a setup cannot leave the
     /// artifact holding two rows under one name. A new name appends, so a row already fitted
     /// keeps both its index and its weights.
-    pub fn set_ms_context(&mut self, name: &str, context: &[f32]) -> Result<i64> {
+    pub fn set_ms_context(
+        &mut self,
+        name: &str,
+        context: &[f32],
+    ) -> Result<i64, SetMsContextError> {
         let mut index = self.meta.ms_context_index.clone().unwrap_or_default();
         // Row 0 is the unnamed setup and must stay zero: it is what an unnamed source gets, and
         // the Python encoder pins it with `padding_idx=0`.
         let rows = match self.tensors.get("enc.setup_emb.weight") {
-            Some((shape, _)) if shape.len() != 2 => {
-                return Err(anyhow!("setup table is {shape:?}, expected 2-D"))
-            }
-            Some((shape, _)) if shape[1] != context.len() => {
-                return Err(anyhow!(
-                    "setup table holds {}-d contexts, got {}",
-                    shape[1],
-                    context.len()
-                ))
+            Some((shape, _)) if shape.len() != 2 || shape[1] != context.len() => {
+                return Err(SetMsContextError {
+                    table: shape.clone(),
+                    context: context.len(),
+                })
             }
             Some((shape, _)) => shape[0],
             None => 1,
@@ -261,7 +359,8 @@ impl Artifact {
         }
         data[row * context.len()..(row + 1) * context.len()].copy_from_slice(context);
         index.insert(name.to_string(), row as i64);
-        self.raw_meta["ms_context_index"] = serde_json::to_value(&index)?;
+        self.raw_meta["ms_context_index"] =
+            serde_json::to_value(&index).expect("a map of names to integers is JSON");
         self.meta.ms_context_index = Some(index);
         Ok(row as i64)
     }
@@ -270,39 +369,41 @@ impl Artifact {
         self.tensors.contains_key(name)
     }
 
-    fn raw(&self, name: &str) -> Result<&(Vec<usize>, Vec<f32>)> {
-        self.tensors
-            .get(name)
-            .ok_or_else(|| anyhow!("missing tensor {name}"))
+    fn raw(&self, name: &str) -> Result<&(Vec<usize>, Vec<f32>), TensorError> {
+        self.tensors.get(name).ok_or_else(|| TensorError::Missing {
+            tensor: name.to_string(),
+        })
     }
 
-    pub fn get1(&self, name: &str) -> Result<ndarray::ArrayView1<'_, f32>> {
+    pub fn get1(&self, name: &str) -> Result<ndarray::ArrayView1<'_, f32>, TensorError> {
         let (shape, data) = self.raw(name)?;
         if shape.len() != 1 {
-            return Err(anyhow!("tensor {name} is {shape:?}, expected 1-D"));
+            return Err(rank_error(name, shape, 1));
         }
         Ok(ndarray::ArrayView1::from(data.as_slice()))
     }
 
-    pub fn get2(&self, name: &str) -> Result<ndarray::ArrayView2<'_, f32>> {
+    pub fn get2(&self, name: &str) -> Result<ndarray::ArrayView2<'_, f32>, TensorError> {
         let (shape, data) = self.raw(name)?;
         if shape.len() != 2 {
-            return Err(anyhow!("tensor {name} is {shape:?}, expected 2-D"));
+            return Err(rank_error(name, shape, 2));
         }
-        ndarray::ArrayView2::from_shape((shape[0], shape[1]), data.as_slice())
-            .with_context(|| format!("reshaping {name}"))
+        let view = ndarray::ArrayView2::from_shape((shape[0], shape[1]), data.as_slice());
+        Ok(view.expect("a tensor holds the values its shape names"))
+    }
+}
+
+fn rank_error(name: &str, shape: &[usize], expected: usize) -> TensorError {
+    TensorError::Rank {
+        tensor: name.to_string(),
+        shape: shape.to_vec(),
+        expected,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn malformed_f32_bytes_are_refused() {
-        let err = le_f32(&[0, 0, 0, 0, 1]).unwrap_err();
-        assert!(err.to_string().contains("not divisible by 4"), "{err}");
-    }
 
     /// The smallest file `load` accepts: the version and backbone gates, and one tensor so the
     /// file is not empty. Named-setup behaviour is about the metadata and one table, so the rest
@@ -372,7 +473,10 @@ mod tests {
         let path = minimal("wrong-width");
         let mut art = Artifact::load(&path).unwrap();
         art.set_ms_context("heron", &[1.0, 1.0, 1.0]).unwrap();
-        let err = art.set_ms_context("cyspat", &[1.0, 1.0]).unwrap_err();
-        assert!(err.to_string().contains("3-d contexts"), "{err}");
+        let refused = SetMsContextError {
+            table: vec![2, 3],
+            context: 2,
+        };
+        assert_eq!(art.set_ms_context("cyspat", &[1.0, 1.0]), Err(refused));
     }
 }

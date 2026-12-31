@@ -11,6 +11,20 @@ pub const H2O: f64 = 18.010_564_684_25;
 /// (ion kind is_b, fragment charge) columns, in the exact order of `chem.ION_TYPES`.
 pub const ION_TYPES: [(bool, u8); 4] = [(true, 1), (false, 1), (true, 2), (false, 2)];
 
+/// A residue outside the 20 standard amino acids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("unsupported residue {residue:?}")]
+pub struct UnsupportedResidue {
+    pub residue: char,
+}
+
+/// An ion type other than `b` or `y`.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("unknown ion type {ion}")]
+pub struct UnknownIonType {
+    pub ion: String,
+}
+
 /// Monoisotopic residue mass (Da) for a standard amino acid, or `None` if unsupported.
 pub fn residue_mass(aa: u8) -> Option<f64> {
     Some(match aa {
@@ -69,10 +83,12 @@ pub fn residue_element_comp(aa: u8) -> Option<[i8; crate::composition::N_ELEMENT
 }
 
 /// Per-position residue masses for a bare (unmodified) peptide.
-pub fn residue_masses(seq: &[u8]) -> anyhow::Result<Vec<f64>> {
+pub fn residue_masses(seq: &[u8]) -> Result<Vec<f64>, UnsupportedResidue> {
     seq.iter()
         .map(|&aa| {
-            residue_mass(aa).ok_or_else(|| anyhow::anyhow!("unsupported residue {:?}", aa as char))
+            residue_mass(aa).ok_or(UnsupportedResidue {
+                residue: char::from(aa),
+            })
         })
         .collect()
 }
@@ -117,12 +133,21 @@ pub fn mono_mass(rm: &[f64]) -> f64 {
 }
 
 /// m/z of a single fragment ion. `ordinal` is 1-based.
-pub fn fragment_mz(rm: &[f64], ion: &str, ordinal: usize, charge: i64) -> anyhow::Result<f64> {
+pub fn fragment_mz(
+    rm: &[f64],
+    ion: &str,
+    ordinal: usize,
+    charge: i64,
+) -> Result<f64, UnknownIonType> {
     let n = rm.len();
     let neutral = match ion {
         "b" => rm[..ordinal].iter().sum::<f64>(),
         "y" => rm[n - ordinal..].iter().sum::<f64>() + H2O,
-        _ => anyhow::bail!("unknown ion type {ion}"),
+        _ => {
+            return Err(UnknownIonType {
+                ion: ion.to_string(),
+            })
+        }
     };
     Ok((neutral + charge as f64 * PROTON) / charge as f64)
 }
@@ -135,6 +160,8 @@ pub fn ms2_target_shape(length: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::composition::CompositionError;
+    use crate::peptide::ModSpecError;
 
     fn approx(a: f64, b: f64, tol: f64) {
         assert!((a - b).abs() < tol, "{a} vs {b}");
@@ -228,12 +255,18 @@ mod tests {
         // A missing nuclide is not an unknown accession: the two diagnoses send a reader to
         // different files (the UNIMOD table vs. the vendored nuclide table).
         let comp = crate::composition::AtomicComposition::parse("Xx(1)").unwrap();
-        let err = comp
-            .mono_mass(crate::unimod::nuclide_masses())
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("no monoisotopic mass for nuclide"), "{err}");
-        assert!(!err.contains("unknown UNIMOD accession"), "{err}");
+        let spec = crate::peptide::ModSpec::Formula {
+            formula: "Xx".to_string(),
+            composition: comp,
+            route: crate::peptide::EncodingRoute::Mass,
+        };
+        let nuclide = "Xx".to_string();
+        assert_eq!(
+            spec.delta_mass(),
+            Err(ModSpecError::Composition(CompositionError::NoNuclideMass {
+                nuclide
+            }))
+        );
     }
 
     #[test]
