@@ -90,6 +90,13 @@ pub enum TensorError {
         width: usize,
         expected: usize,
     },
+    /// The metadata names, or its limits allow, a row the table does not have.
+    #[error("tensor {tensor} has {rows} rows, and none for index {row}")]
+    NoRow {
+        tensor: String,
+        row: i64,
+        rows: usize,
+    },
     #[error("tensor {tensor} is {shape:?}, which is too large to address")]
     TooLarge {
         tensor: String,
@@ -395,6 +402,20 @@ impl Artifact {
             source,
         })
     }
+
+    /// One row of a table, by an index that comes from the metadata.
+    pub fn row(&self, name: &str, row: i64) -> Result<ndarray::ArrayView1<'_, f32>, TensorError> {
+        let table = self.get2(name)?;
+        let rows = table.nrows();
+        match usize::try_from(row) {
+            Ok(index) if index < rows => Ok(table.index_axis_move(ndarray::Axis(0), index)),
+            _ => Err(TensorError::NoRow {
+                tensor: name.to_string(),
+                row,
+                rows,
+            }),
+        }
+    }
 }
 
 /// One row per named acquisition setup.
@@ -411,6 +432,8 @@ fn rank_error(name: &str, shape: &[usize], expected: usize) -> TensorError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::builtin::{load_builtin, BuiltinModel};
+    use crate::{predict, predict_precursors, Precursor, Predictor, PreparedContext};
 
     /// The smallest file `load` accepts: the version and backbone gates, and one tensor so the
     /// file is not empty. Named-setup behaviour is about the metadata and one table, so the rest
@@ -495,5 +518,54 @@ mod tests {
         let empty = (vec![0, usize::MAX], Vec::new());
         art.tensors.insert("w".to_string(), empty);
         assert!(matches!(art.get2("w"), Err(TensorError::TooLarge { .. })));
+    }
+
+    #[test]
+    fn a_row_the_table_does_not_have_is_an_error() {
+        let mut art = load_builtin(BuiltinModel::SmallV0).artifact;
+        let (shape, data) = art.tensors.get_mut("model.charge_emb.weight").unwrap();
+        shape[0] = 2;
+        data.truncate(2 * shape[1]);
+        let refused = |row| TensorError::NoRow {
+            tensor: "model.charge_emb.weight".to_string(),
+            row,
+            rows: 2,
+        };
+        // A library build goes through the batched path, one prediction through the other.
+        let peptide = Peptide::new("PEPTIDEK".to_string(), Vec::new());
+        let context = PreparedContext::new(&art, None, None).unwrap();
+        let precursors = [Precursor {
+            peptide: &peptide,
+            charge: 3,
+        }];
+        let batched = predict_precursors(&art, &precursors, &context, 0.0).err();
+        assert_eq!(batched, Some(refused(3).into()));
+        let single = predict(&art, "PEPTIDEK", 3, None, None, 0.0).err();
+        assert_eq!(single, Some(refused(3).into()));
+        assert_eq!(art.row("model.charge_emb.weight", -1), Err(refused(-1)));
+    }
+
+    /// What a layer one unit wide projects comes out in column order.
+    #[test]
+    fn a_layer_one_unit_wide_batches_like_single_peptides() {
+        let mut art = load_builtin(BuiltinModel::SmallV0).artifact;
+        let d = art.meta.config.d_model;
+        let layer = "model.backbone.net.layers.0";
+        for (name, shape) in [
+            ("linear1.weight", vec![1, d]),
+            ("linear1.bias", vec![1]),
+            ("linear2.weight", vec![d, 1]),
+        ] {
+            let values = vec![0.1; shape.iter().product()];
+            art.tensors
+                .insert(format!("{layer}.{name}"), (shape, values));
+        }
+        let peptide = Peptide::new("PEPTIDEK".to_string(), Vec::new());
+        let predictor = Predictor::new(&art);
+        let batch = predictor.encode_batch(&[&peptide, &peptide]).unwrap();
+        let batched = predictor.predict_rt_batch(&batch, None, None).unwrap()[1];
+        let encoded = predictor.encode(&peptide).unwrap();
+        let single = predictor.predict_rt(&encoded, None, None).unwrap();
+        assert!((batched - single).abs() < 1e-4, "{batched} {single}");
     }
 }

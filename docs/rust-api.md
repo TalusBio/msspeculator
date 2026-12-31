@@ -315,8 +315,8 @@ impl LibrarySink for Indexer {
 ```
 
 An error of the sink ends the build. `stream_library` returns it unchanged in `StreamError::Sink`;
-`StreamError::Library` holds what went wrong while predicting. The errors of these crates are types
-to match on. A message leaves out the cause, which is in `source()`.
+`StreamError::Library` holds everything else, from the settings to the model. The errors of these
+crates are types to match on. A message leaves out a cause that `source()` returns.
 
 The sink is moved onto the writer thread while workers predict, which is why `LibrarySink`
 requires `Send`. `provenance.output` is `None` here: there is no path, no suffix-chosen format,

@@ -273,7 +273,8 @@ pub struct SpectrumRow<'a> {
 /// sink writes, so the sink is moved into the writer thread. A sink that cannot cross that move
 /// would serialize the two halves of the job against each other.
 ///
-/// An error ends the build, and [`stream_library`] returns it as [`StreamError::Sink`].
+/// An error ends the build: the sink is not called again, not even to finish, and
+/// [`stream_library`] returns the error as [`StreamError::Sink`].
 pub trait LibrarySink: Send {
     /// [`Infallible`](std::convert::Infallible) for a sink that cannot fail.
     type Error: std::error::Error + Send + 'static;
@@ -960,6 +961,11 @@ impl<W: Write + Send> LibrarySink for FileSink<W> {
 }
 
 /// Generate a library and write it to `file.out`, picking the format from the path.
+///
+/// # Errors
+///
+/// A build that fails before `file.out` is created leaves the old library as it is. One that fails
+/// later leaves a partial library, beside the sidecar of the old one.
 pub fn write_library(
     request: &LibraryRequest<'_>,
     file: &LibraryFile<'_>,
@@ -1468,12 +1474,14 @@ pub(crate) mod tests {
     /// is why the small ones miss it.
     #[test]
     fn a_sink_that_fails_stops_the_build_instead_of_hanging_it() {
-        struct FailingSink;
+        struct FailingSink {
+            rows: usize,
+        }
 
         #[derive(Debug, thiserror::Error)]
         #[error("no space left on device")]
         struct Full {
-            precursor_charge: i64,
+            rows: usize,
         }
 
         impl LibrarySink for FailingSink {
@@ -1483,14 +1491,16 @@ pub(crate) mod tests {
                 Ok(())
             }
 
-            fn spectrum(&mut self, row: &SpectrumRow<'_>) -> Result<(), Full> {
-                Err(Full {
-                    precursor_charge: row.charge,
-                })
+            fn spectrum(&mut self, _: &SpectrumRow<'_>) -> Result<(), Full> {
+                if self.rows == 100 {
+                    return Err(Full { rows: self.rows });
+                }
+                self.rows += 1;
+                Ok(())
             }
 
             fn finish(&mut self) -> Result<(), Full> {
-                Ok(())
+                panic!("a sink that failed is not finished")
             }
         }
 
@@ -1510,19 +1520,14 @@ pub(crate) mod tests {
         let (digestion, _, _) = request.fasta_mut();
         digestion.min_length = 10;
         digestion.max_length = 10;
-        let error = stream_library(&request, FailingSink).unwrap_err();
+        let error = stream_library(&request, FailingSink { rows: 0 }).unwrap_err();
         assert!(
-            matches!(
-                error,
-                StreamError::Sink(Full {
-                    precursor_charge: 2
-                })
-            ),
+            matches!(error, StreamError::Sink(Full { rows: 100 })),
             "the sink's own error should survive: {error}"
         );
 
         request.fasta_mut().2.max_charge = 12;
-        let error = stream_library(&request, FailingSink).unwrap_err();
+        let error = stream_library(&request, FailingSink { rows: 0 }).unwrap_err();
         assert!(
             matches!(error, StreamError::Library(LibraryError::MaxCharge(_))),
             "{error}"

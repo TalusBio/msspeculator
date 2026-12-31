@@ -61,13 +61,15 @@ fn into_batch(
     weight: &str,
 ) -> Result<Array3<f32>, TensorError> {
     let width = projected.ncols();
-    projected
-        .into_shape_with_order(shape)
-        .map_err(|_| TensorError::Width {
+    if width != shape.2 {
+        return Err(TensorError::Width {
             tensor: weight.to_string(),
             width,
             expected: shape.2,
-        })
+        });
+    }
+    // Copies only what a layer one unit wide projects, which comes out in column order.
+    Ok(projected.into_shape_clone(shape).expect(SAME_SIZE))
 }
 
 fn known_names(index: &HashMap<String, i64>) -> Vec<String> {
@@ -402,17 +404,18 @@ impl<'a> Predictor<'a> {
             .as_ref()
             .ok_or(ContextError::NoAcquisitionEncoder)?;
         let idx = |list: &[String], name: &str| list.iter().position(|n| n == name).unwrap_or(0);
-        let inst = self.art.get2("enc.inst_emb.weight")?;
-        let det = self.art.get2("enc.det_emb.weight")?;
-        let frag = self.art.get2("enc.frag_emb.weight")?;
-        let mut ctx = Array1::zeros(inst.ncols());
+        let mut ctx = Array1::zeros(self.art.get2("enc.inst_emb.weight")?.ncols());
         for (table, row) in [
-            (&inst, idx(&vocab.instruments, instrument)),
-            (&det, idx(&vocab.detectors, detector)),
-            (&frag, idx(&vocab.fragmentations, fragmentation)),
+            ("enc.inst_emb.weight", idx(&vocab.instruments, instrument)),
+            ("enc.det_emb.weight", idx(&vocab.detectors, detector)),
+            (
+                "enc.frag_emb.weight",
+                idx(&vocab.fragmentations, fragmentation),
+            ),
         ] {
+            let embedding = self.art.row(table, row as i64)?;
             if row != 0 {
-                ctx = &ctx + &table.row(row);
+                ctx = &ctx + &embedding;
             }
         }
         if let Some(e) = energy {
@@ -482,15 +485,11 @@ impl<'a> Predictor<'a> {
                 name: setup.to_string(),
                 known: known_names(index),
             })?;
-        Ok(self
-            .art
-            .get2("enc.setup_emb.weight")?
-            .row(row as usize)
-            .to_owned())
+        Ok(self.art.row("enc.setup_emb.weight", row)?.to_owned())
     }
 
     /// The ChromRunbook row of a named dataset.
-    fn dataset_row(&self, dataset: &str) -> Result<usize, ContextError> {
+    fn dataset_row(&self, dataset: &str) -> Result<i64, ContextError> {
         let index = self
             .art
             .meta
@@ -498,7 +497,7 @@ impl<'a> Predictor<'a> {
             .as_ref()
             .ok_or(ContextError::NoDatasets)?;
         match index.get(dataset) {
-            Some(row) => Ok(*row as usize),
+            Some(row) => Ok(*row),
             None => Err(ContextError::UnknownChromContext {
                 name: dataset.to_string(),
                 known: known_names(index),
@@ -509,7 +508,7 @@ impl<'a> Predictor<'a> {
     /// chrom_context for a named dataset (ChromRunbook row lookup).
     pub fn chrom_context(&self, dataset: &str) -> Result<Array1<f32>, ContextError> {
         let row = self.dataset_row(dataset)?;
-        Ok(self.art.get2("runbook.emb.weight")?.row(row).to_owned())
+        Ok(self.art.row("runbook.emb.weight", row)?.to_owned())
     }
 
     /// Resolve chromatography context to the additive RT-feature shift. Like MS context, this
@@ -531,8 +530,8 @@ impl<'a> Predictor<'a> {
     /// standardized space, before denormalization, exactly as torch does it.
     pub fn chrom_affine(&self, dataset: &str) -> Result<(f32, f32), ContextError> {
         let row = self.dataset_row(dataset)?;
-        let log_scale = self.art.get2("runbook.log_scale.weight")?[[row, 0]];
-        let shift = self.art.get2("runbook.shift.weight")?[[row, 0]];
+        let log_scale = self.art.row("runbook.log_scale.weight", row)?[0];
+        let shift = self.art.row("runbook.shift.weight", row)?[0];
         Ok((log_scale.exp(), shift))
     }
 
@@ -748,12 +747,11 @@ impl<'a> Predictor<'a> {
         let cfg = self.cfg();
         let d = cfg.d_model;
         let frag_pos = encoded.frag.nrows();
-        let charge_emb = self.art.get2("model.charge_emb.weight")?;
         let mut ce = Array2::<f32>::zeros((charges.len(), d));
         for (i, &charge) in charges.iter().enumerate() {
-            // Before the charge indexes charge_emb, which has max_charge + 1 rows.
             cfg.check_charge(charge)?;
-            ce.row_mut(i).assign(&charge_emb.row(charge as usize));
+            let embedding = self.art.row("model.charge_emb.weight", charge)?;
+            ce.row_mut(i).assign(&embedding);
         }
 
         let mut frag = Array2::<f32>::zeros((charges.len() * frag_pos, d));
@@ -812,7 +810,6 @@ impl<'a> Predictor<'a> {
             return Ok(Vec::new());
         }
         let cfg = self.cfg();
-        let charge_emb = self.art.get2("model.charge_emb.weight")?;
         for precursor in precursors {
             let BatchPrecursor {
                 peptide_index,
@@ -822,14 +819,13 @@ impl<'a> Predictor<'a> {
                 peptide_index < batch,
                 "precursor names peptide {peptide_index} of a batch of {batch}"
             );
-            // Before the charge indexes charge_emb, which has max_charge + 1 rows.
             cfg.check_charge(charge)?;
         }
 
         let mut frag = Array2::<f32>::zeros((precursors.len() * frag_pos, d));
         let mut ccs_in = Array2::<f32>::zeros((precursors.len(), 2 * d));
         for (row_i, precursor) in precursors.iter().enumerate() {
-            let embedding = charge_emb.row(precursor.charge as usize);
+            let embedding = self.art.row("model.charge_emb.weight", precursor.charge)?;
             ccs_in
                 .slice_mut(s![row_i, 0..d])
                 .assign(&encoded.pooled.row(precursor.peptide_index));

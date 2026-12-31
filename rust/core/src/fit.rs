@@ -32,7 +32,7 @@ pub enum FitError {
     NoContext,
     #[error("library splits to {train} train and {val} val precursors; too few to fit and report")]
     TooFewPrecursors { train: usize, val: usize },
-    #[error("no precursor to fit or score has two residues or more")]
+    #[error("the train or the val split has no precursor of two residues or more")]
     NoFragments,
     #[error(transparent)]
     Predict(#[from] PredictError),

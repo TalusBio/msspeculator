@@ -271,7 +271,7 @@ impl DigestOptions {
     ///
     /// # Errors
     ///
-    /// Half a precursor m/z range.
+    /// Half a precursor m/z range, or one [`PrecursorMzRange::new`] refuses.
     pub fn resolve(self) -> Result<ResolvedDigest, SettingsError> {
         let Self {
             missed_cleavages: Some(missed_cleavages),

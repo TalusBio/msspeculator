@@ -1,5 +1,6 @@
 //! msspeculator Rust inference CLI: FASTA libraries, peptide prediction, and model diagnostics.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
@@ -546,7 +547,8 @@ fn main() -> ExitCode {
     match run(Cli::parse().command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("Error: {}", Report(&error));
+            // Not `eprintln!`, which panics when nobody reads stderr.
+            let _ = writeln!(std::io::stderr(), "Error: {}", Report(&error));
             ExitCode::FAILURE
         }
     }
