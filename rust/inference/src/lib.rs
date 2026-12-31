@@ -16,6 +16,7 @@ pub mod progress;
 mod proteome;
 pub mod provenance;
 pub mod request;
+pub mod settings;
 
 pub use check::{check_against, check_library, Difference, LibraryCheck};
 pub use library::{
@@ -32,3 +33,6 @@ pub use request::{
     DecoyGroup, Decoys, Digestion, GroupMembers, LibraryRequest, Modifications, PeptideEntry,
     PrecursorRules, PredictionSettings, Source,
 };
+#[cfg(feature = "clap")]
+pub use settings::LibraryFlags;
+pub use settings::{DecoyMethod, LibrarySettings, ResolvedSettings};

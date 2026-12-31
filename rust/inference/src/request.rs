@@ -44,7 +44,7 @@ pub enum Source<'a> {
 }
 
 /// Tryptic digestion of a FASTA.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Digestion {
     pub missed_cleavages: usize,
     pub min_length: usize,
@@ -65,7 +65,7 @@ pub struct Modifications<'a> {
 }
 
 /// Which precursors to predict for each modified form.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PrecursorRules {
     pub min_charge: i64,
     pub max_charge: i64,

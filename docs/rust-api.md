@@ -152,6 +152,25 @@ source commit, along with the resolved model, source, and settings.
 A length or charge outside the model's range is refused before the output is touched. To ask about
 one peptide first, load the model and call `artifact.meta.config.check_precursor(&peptide, charge)`.
 
+### Take the settings from a user
+
+`LibrarySettings` holds what a user can choose, each field optional, and reads from a configuration
+file with serde. With the `clap` feature, `LibraryFlags` is the same settings as command-line flags,
+the ones `msspeculator-cli library` has. `or` puts one source of settings over another, and
+`resolve` fills in the defaults:
+
+```rust,ignore
+#[derive(clap::Parser)]
+struct Args {
+    #[command(flatten)]
+    library: LibraryFlags,
+}
+
+let ours = LibrarySettings { decoys: Some(true), ..Default::default() };
+let settings = args.library.settings().or(config_file).or(ours).resolve()?;
+let request = settings.request(settings.fasta(&fasta));
+```
+
 ## Check what a library was built from
 
 A search reading a library someone else built can ask whether it matches the settings it is about

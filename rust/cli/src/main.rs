@@ -3,17 +3,16 @@
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
-use msspeculator_core::{builtin, fit, predict, speclib, ModelSource, MsContext, Prediction};
+use msspeculator_core::{builtin, fit, predict, speclib, MsContext, Prediction};
 use serde_json::json;
 
 mod diagnostics;
 mod progress;
 use msspeculator_inference::{
-    check_against, library, sidecar_path, write_library, Decoys, Digestion, LibraryCheck,
-    LibraryFile, LibraryProvenance, LibraryRequest, Modifications, PrecursorRules,
-    PredictionSettings, Settings, Source,
+    check_against, library, sidecar_path, write_library, LibraryCheck, LibraryFile, LibraryFlags,
+    LibraryProvenance, LibraryRequest, PredictionSettings, Settings, Source,
 };
 
 #[derive(Parser)]
@@ -185,107 +184,25 @@ struct PredictArgs {
     min_intensity: f64,
 }
 
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum CliDecoyMethod {
-    PseudoReverse,
-    Shuffle,
-}
-
 #[derive(clap::Args)]
-#[command(group(clap::ArgGroup::new("sequence_source").required(true).args(["fasta", "peptides"])))]
 struct LibraryArgs {
     #[command(flatten)]
-    artifact: ArtifactArgs,
-    /// FASTA to digest.
-    #[arg(long)]
-    fasta: Option<PathBuf>,
-    /// TSV with charged ProForma and protein IDs. Requires mzSpecLib output.
-    #[arg(long)]
-    peptides: Option<PathBuf>,
+    library: LibraryFlags,
+    /// Override the artifact activation for a controlled inference benchmark.
+    #[arg(long, value_name = "ACTIVATION")]
+    activation: Option<String>,
+    #[command(flatten)]
+    context: ContextArgs,
     /// Output path. Peptide TSV input requires `.mzspeclib.txt` or `.mzspeclib` (optionally `.gz`).
     /// FASTA input also supports DIA-NN TSV for other suffixes.
     #[arg(long)]
     out: PathBuf,
-    #[arg(long, default_value_t = 2, conflicts_with = "peptides")]
-    missed_cleavages: usize,
-    #[arg(long, default_value_t = 7, conflicts_with = "peptides")]
-    min_length: usize,
-    #[arg(long, default_value_t = 30, conflicts_with = "peptides")]
-    max_length: usize,
-    #[arg(long, default_value_t = 2, conflicts_with = "peptides")]
-    min_charge: i64,
-    #[arg(long, default_value_t = 4, conflicts_with = "peptides")]
-    max_charge: i64,
-    /// Keep only precursors whose monoisotopic m/z is at least this (inclusive), so precursors
-    /// outside the acquisition's range are never predicted. Requires `--max-precursor-mz`. FASTA
-    /// input only.
-    #[arg(
-        long,
-        value_name = "MZ",
-        requires = "max_precursor_mz",
-        conflicts_with = "peptides"
-    )]
-    min_precursor_mz: Option<f64>,
-    /// Keep only precursors whose monoisotopic m/z is at most this (inclusive). Requires
-    /// `--min-precursor-mz`. FASTA input only.
-    #[arg(
-        long,
-        value_name = "MZ",
-        requires = "min_precursor_mz",
-        conflicts_with = "peptides"
-    )]
-    max_precursor_mz: Option<f64>,
-    /// Fixed modification rule, `C[UNIMOD:4]`, or global isotope label, `<15N>`. Repeatable.
-    ///
-    /// A site rule is `TARGETS[MOD]` (`C[UNIMOD:4]`, `STY[UNIMOD:21]`), `[MOD]-` for the peptide
-    /// N-terminus or `-[MOD]` for the C-terminus; MOD is `UNIMOD:N`, `Formula:...` or a signed
-    /// mass delta. A global label rule has no target and labels every peptide: `<13C>`, `<15N>`,
-    /// `<18O>`, `<D>`, or several together (`<13C><15N>`). Defaults to `C[UNIMOD:4]`; giving
-    /// any `--fixed-mod` replaces the default, so keep it with `--fixed-mod 'C[UNIMOD:4]'
-    /// --fixed-mod '<15N>'`.
-    #[arg(long, value_name = "RULE", action = clap::ArgAction::Append, conflicts_with = "peptides")]
-    fixed_mod: Vec<String>,
-    /// Disable the default fixed `C[UNIMOD:4]` rule.
-    #[arg(long, conflicts_with_all = ["fixed_mod", "peptides"])]
-    no_fixed_mods: bool,
-    /// Variable modification rule, `M[UNIMOD:35]`, or global isotope label, `<15N>`. Repeatable.
-    ///
-    /// Same rule syntax as `--fixed-mod`. A variable global label emits every peptide both
-    /// unlabelled and labelled, e.g. `--variable-mod '<15N>'`; labels: `<13C>`, `<15N>`,
-    /// `<18O>`, `<D>`, or several applied together (`<13C><15N>`). A label does not count toward
-    /// `--max-variable-mods`: it is one on/off choice per peptide, and it combines with every
-    /// variable site form. Defaults to `M[UNIMOD:35]`; giving any `--variable-mod` replaces the
-    /// default, so keep it with `--variable-mod 'M[UNIMOD:35]' --variable-mod '<15N>'`.
-    #[arg(long, value_name = "RULE", action = clap::ArgAction::Append, conflicts_with = "peptides")]
-    variable_mod: Vec<String>,
-    /// Maximum total number of variable modification placements per peptide. Variable global
-    /// labels do not count toward it.
-    #[arg(long, default_value_t = 1, conflicts_with = "peptides")]
-    max_variable_mods: usize,
-    #[command(flatten)]
-    context: ContextArgs,
-    /// Drop fragments below this base-peak-relative intensity.
-    #[arg(long, default_value_t = 0.01)]
-    min_intensity: f64,
-    /// Keep at most this many of the strongest fragments per precursor. Applied after
-    /// `--min-intensity`, so a precursor with fewer surviving peaks keeps all of them.
-    #[arg(long, value_name = "N")]
-    max_fragments: Option<usize>,
     /// Where to write the resolved-configuration sidecar. Defaults to `<out>.config.json`.
     #[arg(long, value_name = "PATH", conflicts_with = "no_config_out")]
     config_out: Option<PathBuf>,
     /// Skip the resolved-configuration sidecar.
     #[arg(long)]
     no_config_out: bool,
-    /// Generate decoys, by --decoy-method.
-    #[arg(long)]
-    decoys: bool,
-    /// Decoy method [default: pseudo-reverse].
-    #[arg(long, value_enum)]
-    decoy_method: Option<CliDecoyMethod>,
-    /// Seed for shuffled decoys [default: 42].
-    #[arg(long)]
-    decoy_seed: Option<u64>,
     /// Suppress the progress line. It already goes quiet when stderr is not a terminal, so this
     /// is for a log that should carry only the summary.
     #[arg(long)]
@@ -514,75 +431,24 @@ fn run_library(args: LibraryArgs) -> Result<()> {
     let overwrite = |provenance: &LibraryProvenance| {
         report_overwrite(&args.out, config_out.as_deref(), &provenance.settings);
     };
-    let model = ModelSource::from_spec(&args.artifact.model)?;
-    let default_fixed = ["C[UNIMOD:4]".to_string()];
-    let default_variable = ["M[UNIMOD:35]".to_string()];
-    let source = if let Some(peptides) = &args.peptides {
-        Source::Table(peptides)
-    } else {
-        let mz_range = match (args.min_precursor_mz, args.max_precursor_mz) {
-            (Some(mz_min), Some(mz_max)) => Some(library::PrecursorMzRange::new(mz_min, mz_max)?),
-            (None, None) => None,
-            (Some(_), None) | (None, Some(_)) => {
-                unreachable!("clap requires both precursor m/z bounds together")
-            }
-        };
-        Source::Fasta {
-            path: args
-                .fasta
-                .as_deref()
-                .expect("clap requires a sequence source"),
-            digestion: Digestion {
-                missed_cleavages: args.missed_cleavages,
-                min_length: args.min_length,
-                max_length: args.max_length,
-            },
-            modifications: Modifications {
-                fixed: if args.no_fixed_mods {
-                    &[]
-                } else if args.fixed_mod.is_empty() {
-                    &default_fixed
-                } else {
-                    &args.fixed_mod
-                },
-                variable: if args.variable_mod.is_empty() {
-                    &default_variable
-                } else {
-                    &args.variable_mod
-                },
-                max_variable: args.max_variable_mods,
-            },
-            precursors: PrecursorRules {
-                min_charge: args.min_charge,
-                max_charge: args.max_charge,
-                mz_range,
-            },
-        }
+    let settings = args.library.settings().resolve()?;
+    let source = match (&args.library.fasta, &args.library.peptides) {
+        (Some(fasta), None) => settings.fasta(fasta),
+        (None, Some(peptides)) => Source::Table(peptides),
+        (None, None) | (Some(_), Some(_)) => unreachable!("clap requires one sequence source"),
     };
-    let decoys = match (args.decoys, args.decoy_method) {
-        (false, _) => Decoys::None,
-        (true, None | Some(CliDecoyMethod::PseudoReverse)) => Decoys::PseudoReverse,
-        (true, Some(CliDecoyMethod::Shuffle)) => Decoys::Shuffle {
-            seed: args.decoy_seed.unwrap_or(42),
-        },
-    };
-    if args.decoy_seed.is_some() && !matches!(decoys, Decoys::Shuffle { seed: _ }) {
-        bail!("--decoy-seed needs --decoys --decoy-method shuffle");
-    }
     let ms_context = args.context.ms_context();
+    let request = settings.request(source);
     let stats = write_library(
         &LibraryRequest {
-            source,
-            decoys,
             prediction: PredictionSettings {
-                model,
-                activation: args.artifact.activation.as_deref(),
+                activation: args.activation.as_deref(),
                 ms_context: ms_context.as_ref(),
                 chrom_context: args.context.chrom_context.as_deref(),
-                min_intensity: args.min_intensity,
-                max_fragments: args.max_fragments,
+                ..request.prediction
             },
             progress: Some(&report),
+            ..request
         },
         &LibraryFile {
             out: &args.out,
@@ -658,74 +524,6 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn library_accepts_one_sequence_source_and_peptide_decoy_options() {
-        let parsed = Cli::try_parse_from([
-            "msspeculator-cli",
-            "library",
-            "--peptides",
-            "peptides.tsv",
-            "--out",
-            "library.mzspeclib.txt",
-            "--decoys",
-            "--decoy-method",
-            "shuffle",
-            "--decoy-seed",
-            "7",
-        ])
-        .unwrap();
-        let Command::Library(args) = parsed.command else {
-            panic!("expected library command");
-        };
-        assert_eq!(args.peptides.as_deref(), Some(Path::new("peptides.tsv")));
-        assert!(matches!(args.decoy_method, Some(CliDecoyMethod::Shuffle)));
-        assert_eq!(args.decoy_seed, Some(7));
-
-        for extra in ["--fasta", "--min-length"] {
-            let mut argv = vec![
-                "msspeculator-cli",
-                "library",
-                "--peptides",
-                "peptides.tsv",
-                "--out",
-                "library.mzspeclib.txt",
-                extra,
-            ];
-            argv.push(if extra == "--fasta" {
-                "proteome.fasta"
-            } else {
-                "7"
-            });
-            assert!(Cli::try_parse_from(argv).is_err());
-        }
-    }
-
-    /// A range is both bounds or neither: half a range would have to invent the other end.
-    #[test]
-    fn a_precursor_mz_range_needs_both_bounds() {
-        let library = |extra: &[&'static str]| {
-            let mut argv = vec![
-                "msspeculator-cli",
-                "library",
-                "--fasta",
-                "proteome.fasta",
-                "--out",
-                "library.tsv",
-            ];
-            argv.extend_from_slice(extra);
-            Cli::try_parse_from(argv)
-        };
-        let parsed = library(&["--min-precursor-mz", "400", "--max-precursor-mz", "1000"]).unwrap();
-        let Command::Library(args) = parsed.command else {
-            panic!("expected library command");
-        };
-        assert_eq!(args.min_precursor_mz, Some(400.0));
-        assert_eq!(args.max_precursor_mz, Some(1000.0));
-
-        assert!(library(&["--min-precursor-mz", "400"]).is_err());
-        assert!(library(&["--max-precursor-mz", "1000"]).is_err());
-    }
 
     #[test]
     fn ms_context_reads_a_bare_name_as_a_setup_and_four_parts_as_factors() {
