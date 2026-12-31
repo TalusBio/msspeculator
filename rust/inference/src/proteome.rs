@@ -45,76 +45,6 @@ impl std::fmt::Display for FastaId<'_> {
     }
 }
 
-/// The stripped residues of one spectrum's peptide.
-///
-/// Residues are ASCII by construction, so the iterator yields bytes.
-#[derive(Clone, Copy)]
-pub struct Residues<'a> {
-    source: &'a str,
-    reversed: bool,
-}
-
-impl<'a> Residues<'a> {
-    /// The residues as written.
-    ///
-    /// Public because a caller assembling a [`SpectrumRow`] for its own tests needs it.
-    ///
-    /// [`SpectrumRow`]: crate::SpectrumRow
-    pub fn target(source: &'a str) -> Self {
-        Self {
-            source,
-            reversed: false,
-        }
-    }
-
-    /// The pseudo-reversed reading of the same peptide: first and last residue pinned so the
-    /// decoy keeps its tryptic context, everything between them backwards.
-    pub fn pseudo_reversed(source: &'a str) -> Self {
-        Self {
-            source,
-            reversed: true,
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.source.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.source.is_empty()
-    }
-
-    pub fn iter(self) -> impl ExactSizeIterator<Item = u8> + 'a {
-        let bytes = self.source.as_bytes();
-        let length = bytes.len();
-        let reversed = self.reversed;
-        (0..length).map(move |i| {
-            // A sequence of two residues or fewer is all termini, so there is nothing to turn
-            // around and the reading is the same either way.
-            let source = if reversed && length > 2 && i > 0 && i < length - 1 {
-                length - 1 - i
-            } else {
-                i
-            };
-            bytes[source]
-        })
-    }
-}
-
-impl std::fmt::Display for Residues<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        use std::fmt::Write;
-        if !self.reversed {
-            return f.write_str(self.source);
-        }
-        for residue in self.iter() {
-            // ASCII by construction, so the byte and the char are the same value.
-            f.write_char(residue as char)?;
-        }
-        Ok(())
-    }
-}
-
 /// The names of the proteins one peptide came from.
 ///
 /// Anything that can be iterated by reference for strings is one: an array, a `Vec<String>`, or a
@@ -683,21 +613,6 @@ mod tests {
         assert!(digest.contains("PEPTIDEK"));
         assert!(!digest.contains("PEPTIDE"));
         assert!(!digest.contains("PEDITPEK"));
-    }
-
-    #[test]
-    fn reversed_residues_pin_the_termini_and_need_no_string() {
-        let read = |residues: Residues<'_>| residues.iter().map(|b| b as char).collect::<String>();
-        assert_eq!(read(Residues::pseudo_reversed("PEPTIDEK")), "PEDITPEK");
-        assert_eq!(read(Residues::target("PEPTIDEK")), "PEPTIDEK");
-        // Two residues or fewer are all termini, so there is nothing to turn around.
-        for short in ["", "K", "AK"] {
-            assert_eq!(read(Residues::pseudo_reversed(short)), short);
-        }
-        // `Display` and the iterator have to agree, since sinks use whichever suits them.
-        let reversed = Residues::pseudo_reversed("PEPTIDEK");
-        assert_eq!(reversed.to_string(), read(reversed));
-        assert_eq!(reversed.len(), 8);
     }
 
     #[test]

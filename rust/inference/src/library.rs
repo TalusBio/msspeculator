@@ -17,7 +17,7 @@ use msspeculator_core::{predict_precursors, Artifact, Precursor, Prediction, Pre
 use crate::decoy::{reorder_peptide, DecoyOrders};
 use crate::peptide_library::{run_list, List};
 use crate::progress::{Phase, Reporter};
-use crate::proteome::{Digest, ProteinGroup, Proteins, Residues};
+use crate::proteome::{Digest, ProteinGroup, Proteins};
 use crate::provenance::{resolve_provenance, write_sidecar, LibraryProvenance, Output};
 use crate::request::{
     Decoys, Digestion, LibraryRequest, Modifications, PrecursorRules, PredictionSettings, Source,
@@ -204,7 +204,7 @@ pub struct Peak<'a> {
 /// sink's only job is spelling: no sink can disagree with another about what the library contains.
 pub struct SpectrumRow<'a> {
     /// The peptide's residues, unmodified: those of [`Self::peptide`].
-    pub stripped: Residues<'a>,
+    pub stripped: &'a str,
     /// The proteins whose digest produced this peptide, as a list. DIA-NN's `;` separator is a
     /// property of that format alone, so its writer joins them and nothing else has to know.
     pub proteins: ProteinGroup<'a>,
@@ -628,7 +628,7 @@ fn spectrum_row<'a>(
         });
     }
     Ok(SpectrumRow {
-        stripped: Residues::target(&item.peptide.sequence),
+        stripped: &item.peptide.sequence,
         proteins: ProteinGroup::new(&item.proteins, item.generated),
         peptide: &item.peptide,
         proforma,

@@ -325,7 +325,7 @@ group is ordered by identifier rather than by position in the file. DIA-NN outpu
 with `;` because its format has one protein column; mzSpecLib writes one `MS:1000885|protein
 accession` line per member, which is the form a reader can take apart again.
 
-`SpectrumRow` likewise carries `peptide: &Peptide` and `stripped: Residues` rather than either
+`SpectrumRow` likewise carries `peptide: &Peptide` and `stripped: &str` rather than either
 format's spelling of them: DIA-NN's writer renders `PEPC(UniMod:4)IDER`, mzSpecLib uses the
 ProForma string in `proforma`.
 
