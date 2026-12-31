@@ -615,12 +615,7 @@ mod tests {
             .and_then(|library| library.find_subcommand_mut("fasta"))
             .expect("library fasta subcommand");
         let help = library.render_long_help().to_string();
-        for expected in [
-            "--variable-mod '<15N>'",
-            "`<13C>`, `<15N>`, `<18O>`, `<D>`",
-            "does not count toward `--max-variable-mods`",
-            "Variable global labels do not count toward it",
-        ] {
+        for expected in ["`TARGETS[MOD]`", "`<13C>`, `<15N>`, `<18O>`, `<D>`"] {
             assert!(
                 help.contains(expected),
                 "{expected:?} missing from:\n{help}"

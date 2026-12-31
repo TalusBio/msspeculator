@@ -34,8 +34,6 @@ use crate::request::{
 };
 
 /// What a user chose, on a command line or in a configuration file. `None` was not chosen.
-///
-/// A program that takes a list of peptides needs only [`PredictionOptions`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, clap::Args)]
 #[serde(default, deny_unknown_fields)]
 pub struct LibrarySettings {
@@ -45,15 +43,13 @@ pub struct LibrarySettings {
     pub prediction: PredictionOptions,
 }
 
-/// Which precursors to make of a FASTA.
-///
-/// The text of each field is its `--help`, where `show_default` adds the default.
+/// Which precursors to make of a FASTA. The field docs are the `--help`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, clap::Args)]
 #[serde(default, deny_unknown_fields)]
 #[command(arg(
     clap::Arg::new("no_fixed_mods")
         .long("no-fixed-mods")
-        .help("Use no fixed modifications, not even the default")
+        .help("Use no fixed modifications")
         .action(clap::ArgAction::SetTrue)
         .conflicts_with("fixed_mods")
 ))]
@@ -61,10 +57,10 @@ pub struct DigestOptions {
     /// Missed cleavages a peptide may have.
     #[arg(long, value_name = "N")]
     pub missed_cleavages: Option<usize>,
-    /// Shortest peptide to digest.
+    /// Shortest peptide, in residues.
     #[arg(long, value_name = "N")]
     pub min_length: Option<usize>,
-    /// Longest peptide to digest.
+    /// Longest peptide, in residues.
     #[arg(long, value_name = "N")]
     pub max_length: Option<usize>,
     /// Lowest precursor charge.
@@ -73,47 +69,35 @@ pub struct DigestOptions {
     /// Highest precursor charge.
     #[arg(long, value_name = "Z")]
     pub max_charge: Option<i64>,
-    /// Keep only precursors whose monoisotopic m/z is at least this (inclusive), so precursors
-    /// outside the acquisition's range are never predicted. Requires `--max-precursor-mz`. FASTA
-    /// input only.
+    /// Lowest monoisotopic precursor m/z, inclusive.
     #[arg(long, value_name = "MZ")]
     pub min_precursor_mz: Option<f64>,
-    /// Keep only precursors whose monoisotopic m/z is at most this (inclusive). Requires
-    /// `--min-precursor-mz`. FASTA input only.
+    /// Highest monoisotopic precursor m/z, inclusive.
     #[arg(long, value_name = "MZ")]
     pub max_precursor_mz: Option<f64>,
-    /// Fixed modification rule, `C[UNIMOD:4]`, or global isotope label, `<15N>`. Repeatable.
+    /// Modification of every matching site. Repeatable; replaces the default.
     ///
-    /// A site rule is `TARGETS[MOD]` (`C[UNIMOD:4]`, `STY[UNIMOD:21]`), `[MOD]-` for the peptide
-    /// N-terminus or `-[MOD]` for the C-terminus; MOD is `UNIMOD:N`, `Formula:...` or a signed
-    /// mass delta. A global label rule has no target and labels every peptide: `<13C>`, `<15N>`,
-    /// `<18O>`, `<D>`, or several together (`<13C><15N>`). Giving any `--fixed-mod` replaces
-    /// the default, so keep it with `--fixed-mod 'C[UNIMOD:4]' --fixed-mod '<15N>'`.
+    /// `TARGETS[MOD]` for residues (`STY[UNIMOD:21]`), `[MOD]-` for the N-terminus, `-[MOD]` for the
+    /// C-terminus. MOD is `UNIMOD:N`, `Formula:...` or a signed mass. A label, `<13C>`, `<15N>`,
+    /// `<18O>`, `<D>` or several (`<13C><15N>`), applies to the whole peptide.
     #[arg(
         long = "fixed-mod",
         value_name = "RULE",
         default_values_if("no_fixed_mods", "true", NO_RULES)
     )]
     pub fixed_mods: Option<Vec<String>>,
-    /// Variable modification rule, `M[UNIMOD:35]`, or global isotope label, `<15N>`. Repeatable.
-    ///
-    /// Same rule syntax as `--fixed-mod`. A variable global label emits every peptide both
-    /// unlabelled and labelled, e.g. `--variable-mod '<15N>'`; labels: `<13C>`, `<15N>`,
-    /// `<18O>`, `<D>`, or several applied together (`<13C><15N>`). A label does not count toward
-    /// `--max-variable-mods`: it is one on/off choice per peptide, and it combines with every
-    /// variable site form. Giving any `--variable-mod` replaces the default, so keep it with
-    /// `--variable-mod 'M[UNIMOD:35]' --variable-mod '<15N>'`.
+    /// Modification that may be present or absent, written as for `--fixed-mod`. Repeatable; replaces
+    /// the default.
     #[arg(long = "variable-mod", value_name = "RULE")]
     pub variable_mods: Option<Vec<String>>,
-    /// Maximum total number of variable modification placements per peptide. Variable global
-    /// labels do not count toward it.
+    /// Most variable modifications on one peptide, not counting labels.
     #[arg(long, value_name = "N")]
     pub max_variable_mods: Option<usize>,
 }
 
 const NO_RULES: [&str; 0] = [];
 
-/// How to predict any precursors, and their decoys.
+/// How to predict precursors, and whether to add decoys. All that a list of peptides needs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, clap::Args)]
 #[serde(default, deny_unknown_fields)]
 #[command(arg(
@@ -125,17 +109,16 @@ const NO_RULES: [&str; 0] = [];
         .conflicts_with_all(["decoy_method", "decoy_seed"])
 ))]
 pub struct PredictionOptions {
-    /// The model: a path to a .safetensors artifact, or `builtin:NAME` for one compiled in.
+    /// Path to a `.safetensors` model, or `builtin:NAME`.
     #[arg(long)]
     pub model: Option<String>,
-    /// Drop fragments below this base-peak-relative intensity.
+    /// Drop fragments below this fraction of the strongest.
     #[arg(long, value_name = "FRACTION")]
     pub min_intensity: Option<f64>,
-    /// Keep at most this many of the strongest fragments per precursor. Applied after
-    /// `--min-intensity`, so a precursor with fewer surviving peaks keeps all of them.
+    /// Keep only this many of the strongest fragments per precursor.
     #[arg(long, value_name = "N")]
     pub max_fragments: Option<usize>,
-    /// Give each target a decoy, made by `--decoy-method`.
+    /// Add a decoy for each target.
     #[arg(
         long,
         num_args = 0,
@@ -188,8 +171,7 @@ impl LibrarySettings {
         }
     }
 
-    /// These settings, with the default of everything that was not chosen. For a record of what a
-    /// program used.
+    /// These settings, with the default of everything that was not chosen.
     pub fn filled(self) -> Self {
         Self {
             digest: self.digest.filled(),
@@ -197,8 +179,8 @@ impl LibrarySettings {
         }
     }
 
-    /// Add its default to the help of `arg`: from `self`, what the program wants different, or
-    /// from this crate. For `#[command(mut_args(...))]` on the program's arguments.
+    /// Add its default to the help of `arg`: from `self`, or else from this crate. For
+    /// `#[command(mut_args(...))]`.
     pub fn show_default(self, arg: clap::Arg) -> clap::Arg {
         use clap::builder::StyledStr;
         use serde_json::Value;
@@ -409,8 +391,7 @@ impl ResolvedDigest {
 }
 
 impl ResolvedPrediction {
-    /// Predict `source` with no activation override, context or progress report. The caller sets
-    /// those it has.
+    /// Predict `source`. The caller sets the activation, contexts and progress report it has.
     pub fn request<'a>(&self, source: Source<'a>) -> LibraryRequest<'a> {
         LibraryRequest {
             source,
