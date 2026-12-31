@@ -7,6 +7,8 @@
 //! mutable title/alias table.
 
 use std::collections::BTreeSet;
+use std::num::ParseIntError;
+use std::str::FromStr;
 
 use pest::iterators::Pair;
 use pest::Parser;
@@ -57,12 +59,20 @@ pub enum NotationError {
          signed mass delta (\"+15.994915\")"
     )]
     NotADescriptor,
+    /// No source for a zero, which is a number.
     #[error("isotope number {text} is not a positive 32-bit integer")]
-    IsotopeNumber { text: String },
+    IsotopeNumber {
+        text: String,
+        source: Option<ParseIntError>,
+    },
+    /// No source for a zero, which is a number.
     #[error("formula cardinality {text} is not a nonzero 32-bit integer")]
-    Cardinality { text: String },
+    Cardinality {
+        text: String,
+        source: Option<ParseIntError>,
+    },
     #[error("UNIMOD accession {text} is not a 32-bit integer")]
-    AccessionNumber { text: String },
+    AccessionNumber { text: String, source: ParseIntError },
     #[error(transparent)]
     UnknownAccession(#[from] UnknownAccession),
     #[error("mass delta {text} must be finite and nonzero")]
@@ -102,18 +112,30 @@ fn parse(rule: Rule, input: &str) -> Result<Pair<'_, Rule>, NotationError> {
     Ok(parsed.next().expect("a successful parse is not empty"))
 }
 
+/// Fails with `None` for a zero.
+fn nonzero<N>(text: &str) -> Result<N, Option<ParseIntError>>
+where
+    N: FromStr<Err = ParseIntError> + Default + PartialEq,
+{
+    let value = text.parse().map_err(Some)?;
+    if value == N::default() {
+        return Err(None);
+    }
+    Ok(value)
+}
+
 fn isotope_number(pair: Pair<'_, Rule>) -> Result<u32, NotationError> {
-    let value = pair.as_str().parse().ok().filter(|value| *value != 0);
-    value.ok_or_else(|| NotationError::IsotopeNumber {
+    nonzero(pair.as_str()).map_err(|source| NotationError::IsotopeNumber {
         text: pair.as_str().to_string(),
+        source,
     })
 }
 
 fn cardinality(pair: Option<Pair<'_, Rule>>) -> Result<i32, NotationError> {
     let Some(pair) = pair else { return Ok(1) };
-    let value = pair.as_str().parse().ok().filter(|value| *value != 0);
-    value.ok_or_else(|| NotationError::Cardinality {
+    nonzero(pair.as_str()).map_err(|source| NotationError::Cardinality {
         text: pair.as_str().to_string(),
+        source,
     })
 }
 
@@ -179,9 +201,12 @@ fn parse_modification(pair: Pair<'_, Rule>) -> Result<ModSpec, NotationError> {
                 .as_str()
                 .strip_prefix("UNIMOD:")
                 .expect("UNIMOD grammar lost prefix");
-            let accession = text.parse().map_err(|_| NotationError::AccessionNumber {
-                text: text.to_string(),
-            })?;
+            let accession = text
+                .parse()
+                .map_err(|source| NotationError::AccessionNumber {
+                    text: text.to_string(),
+                    source,
+                })?;
             Ok(unimod_spec(accession)?)
         }
         Rule::mass_delta => {

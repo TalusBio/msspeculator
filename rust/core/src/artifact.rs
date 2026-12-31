@@ -74,7 +74,7 @@ pub struct ArtifactWriteError {
 }
 
 /// A tensor the model needs is not there, or not of the shape it is used with.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum TensorError {
     #[error("missing tensor {tensor}")]
     Missing { tensor: String },
@@ -91,7 +91,11 @@ pub enum TensorError {
         expected: usize,
     },
     #[error("tensor {tensor} is {shape:?}, which is too large to address")]
-    TooLarge { tensor: String, shape: Vec<usize> },
+    TooLarge {
+        tensor: String,
+        shape: Vec<usize>,
+        source: ndarray::ShapeError,
+    },
 }
 
 /// A length or charge outside what the model takes.
@@ -385,9 +389,10 @@ impl Artifact {
         }
         let view = ndarray::ArrayView2::from_shape((shape[0], shape[1]), data.as_slice());
         // An empty tensor can name a side of any length.
-        view.map_err(|_| TensorError::TooLarge {
+        view.map_err(|source| TensorError::TooLarge {
             tensor: name.to_string(),
             shape: shape.clone(),
+            source,
         })
     }
 }

@@ -16,7 +16,7 @@ use crate::proforma::ProformaError;
 use crate::tokenize::{self, CTERM_IDX, FRAG_OFFSET, NTERM_IDX};
 
 /// Why a requested acquisition or chromatography context cannot be applied.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum ContextError {
     #[error("artifact has no acquisition encoder")]
     NoAcquisitionEncoder,
