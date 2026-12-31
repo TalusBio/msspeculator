@@ -160,14 +160,19 @@ the ones `msspeculator-cli library` has. `or` puts one source of settings over a
 `resolve` fills in the defaults:
 
 ```rust,ignore
+/// What this program wants different.
+fn ours() -> LibrarySettings {
+    LibrarySettings { decoys: Some(true), ..Default::default() }
+}
+
 #[derive(clap::Parser)]
+#[command(mut_args(|arg| ours().show_default(arg)))]
 struct Args {
     #[command(flatten)]
     library: LibraryFlags,
 }
 
-let ours = LibrarySettings { decoys: Some(true), ..Default::default() };
-let settings = args.library.settings().or(config_file).or(ours).resolve()?;
+let settings = args.library.settings().or(config_file).or(ours()).resolve()?;
 let request = settings.request(settings.fasta(&fasta));
 ```
 

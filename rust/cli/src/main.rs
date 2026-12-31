@@ -12,7 +12,7 @@ mod diagnostics;
 mod progress;
 use msspeculator_inference::{
     check_against, library, sidecar_path, write_library, LibraryCheck, LibraryFile, LibraryFlags,
-    LibraryProvenance, LibraryRequest, PredictionSettings, Settings, Source,
+    LibraryProvenance, LibraryRequest, LibrarySettings, PredictionSettings, Settings, Source,
 };
 
 #[derive(Parser)]
@@ -185,6 +185,7 @@ struct PredictArgs {
 }
 
 #[derive(clap::Args)]
+#[command(mut_args(|arg| LibrarySettings::default().show_default(arg)))]
 struct LibraryArgs {
     #[command(flatten)]
     library: LibraryFlags,
