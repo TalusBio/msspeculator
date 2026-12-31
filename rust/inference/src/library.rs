@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
@@ -13,10 +14,10 @@ use msspeculator_core::proforma::{
 };
 use msspeculator_core::{predict_precursors, Artifact, Precursor, Prediction, PreparedContext};
 
-use crate::decoy::{warn_skipped, DigestDecoys};
+use crate::decoy::{reorder_peptide, DecoyOrders};
 use crate::peptide_library::{run_list, List};
 use crate::progress::{Phase, Reporter};
-use crate::proteome::{peptides, Digest, PeptideRef, ProteinGroup, Residues};
+use crate::proteome::{Digest, ProteinGroup, Proteins};
 use crate::provenance::{resolve_provenance, write_sidecar, LibraryProvenance, Output};
 use crate::request::{
     Decoys, Digestion, LibraryRequest, Modifications, PrecursorRules, PredictionSettings, Source,
@@ -114,9 +115,16 @@ pub(crate) struct LoadedModel {
     pub artifact: Artifact,
     pub digest: String,
     pub context: PreparedContext,
+    pub elapsed: Duration,
 }
 
-pub(crate) fn load_model(settings: &PredictionSettings<'_>) -> Result<LoadedModel> {
+pub(crate) fn load_model(
+    settings: &PredictionSettings<'_>,
+    reporter: &Reporter<'_>,
+) -> Result<LoadedModel> {
+    // Reading an artifact reports nothing on the way, so there is no total to give.
+    reporter.at(Phase::Loading, 0, 0);
+    let started = Instant::now();
     let model = msspeculator_core::load_source(settings.model.clone())?;
     let mut artifact = model.artifact;
     apply_activation_override(&mut artifact, settings.activation)?;
@@ -125,6 +133,7 @@ pub(crate) fn load_model(settings: &PredictionSettings<'_>) -> Result<LoadedMode
         artifact,
         digest: model.digest,
         context,
+        elapsed: started.elapsed(),
     })
 }
 
@@ -195,7 +204,7 @@ pub struct Peak<'a> {
 /// sink's only job is spelling: no sink can disagree with another about what the library contains.
 pub struct SpectrumRow<'a> {
     /// The peptide's residues, unmodified: those of [`Self::peptide`].
-    pub stripped: Residues<'a>,
+    pub stripped: &'a str,
     /// The proteins whose digest produced this peptide, as a list. DIA-NN's `;` separator is a
     /// property of that format alone, so its writer joins them and nothing else has to know.
     pub proteins: ProteinGroup<'a>,
@@ -226,7 +235,7 @@ pub struct SpectrumRow<'a> {
     pub peaks: Vec<Peak<'a>>,
 }
 
-/// A library serialization: one header, then one entry per precursor, in prediction order.
+/// A library serialization: one header, then one entry per precursor, in no specified order.
 ///
 /// `Send` because prediction and serialization run on separate threads: workers predict while the
 /// sink writes, so the sink is moved into the writer thread. A sink that cannot cross that move
@@ -241,7 +250,7 @@ pub trait LibrarySink: Send {
     fn finish(&mut self) -> Result<()>;
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct LibraryStats {
     pub proteins: usize,
     pub peptides: usize,
@@ -290,33 +299,6 @@ fn target_overlap(a: &ModificationTarget, b: &ModificationTarget) -> bool {
     }
 }
 
-/// The decoy peptidoform: residues pseudo-reversed, and each residue modification carried to
-/// wherever its residue ended up. Terminal modifications stay terminal.
-pub(crate) fn pseudo_reverse_peptide(peptide: &Peptide) -> Peptide {
-    let length = peptide.sequence.chars().count();
-    let mods = peptide
-        .mods
-        .iter()
-        .map(|(site, spec)| {
-            let site = match site {
-                Site::Residue(index) if *index > 0 && *index + 1 < length => {
-                    Site::Residue(length - 1 - index)
-                }
-                _ => *site,
-            };
-            (site, spec.clone())
-        })
-        .collect();
-    // The same reversal the collision check asks about, rather than a second implementation of the
-    // rule: a divergence between them would let a decoy equal a target, silently.
-    // A decoy is the same molecule rearranged, so it keeps its target's global isotope labels.
-    Peptide::new(
-        Residues::pseudo_reversed(&peptide.sequence).to_string(),
-        mods,
-    )
-    .with_labels(peptide.labels)
-}
-
 /// The charges at which this peptidoform is a precursor the range keeps, in request order.
 ///
 /// Tested on the m/z the model will report for it, computed the same way from the same residue
@@ -346,8 +328,7 @@ fn precursor_charges(
 
 /// A decoy shares its target's charge list, which is only right while it shares its mass.
 ///
-/// Pseudo-reversal permutes residues and carries each modification with its residue, so the sum
-/// is the same up to the order it is added in; the tolerance is for that rounding alone.
+/// The tolerance is for the rounding of the same sum in another order.
 fn assert_same_mass(target: &Peptide, decoy: &Peptide) -> Result<()> {
     let target_mass: f64 = target.residue_masses()?.iter().sum();
     let decoy_mass: f64 = decoy.residue_masses()?.iter().sum();
@@ -441,11 +422,14 @@ fn library_rules(fixed_mods: &[String], variable_mods: &[String]) -> Result<Libr
 /// on/off choice for the whole peptide, not a placement competing with site modifications.
 fn modified_forms(
     sequence: &str,
-    fixed_rules: &[ModificationRule],
-    variable_rules: &[ModificationRule],
+    rules: &LibraryRules,
     max_variable: usize,
-    label_states: &[IsotopeLabels],
 ) -> Result<Vec<Peptide>> {
+    let LibraryRules {
+        fixed: fixed_rules,
+        variable: variable_rules,
+        label_states,
+    } = rules;
     assert!(!label_states.is_empty());
     let mut fixed = Vec::new();
     for rule in fixed_rules {
@@ -509,74 +493,57 @@ fn ccs_to_bruker_mobility(ccs: f64, charge: i64, precursor_mz: f64) -> f64 {
     ccs * reduced_mass.sqrt() / charge as f64 / CCS_IM_COEF
 }
 
-/// One peptidoform on its way to a worker.
-///
-/// Carries the flyweight rather than copies: `source` is an atomic increment and an index, and it
-/// answers the protein group, a decoy's included, without materializing it.
-struct PendingPeptide {
-    source: PeptideRef,
-    peptide: Peptide,
-    /// The charges this peptidoform is predicted at: the requested range, less any the precursor
-    /// m/z range excludes. Never empty; a form with no charge left is never queued.
+/// One peptidoform a source asks for.
+pub(crate) struct Entry<'a> {
+    pub peptide: Cow<'a, Peptide>,
+    pub charges: &'a [i64],
+    pub proteins: Proteins<'a>,
+    /// The first of its decoy groups, one per charge. `None` to have them numbered here.
+    pub group: Option<usize>,
+    pub role: Role,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// Gets a decoy when the request asks for them.
+    Target,
+    /// Its decoy is an entry of its own.
+    PairedTarget,
+    Decoy,
+}
+
+/// What the prediction path has to know of a source besides its entries.
+pub(crate) struct Supply<'a> {
+    /// Proteins, peptides and digestion time.
+    pub stats: LibraryStats,
+    pub mz_range: Option<PrecursorMzRange>,
+    /// Whether the first sequence, a target's, may not have the second as its decoy.
+    pub taken: &'a dyn Fn(&str, &str) -> bool,
+    /// Listed precursors, which no generated decoy may repeat.
+    pub listed: &'a HashSet<(String, i64)>,
+}
+
+/// Takes one entry, and says whether to go on.
+pub(crate) type Emit<'e, 'a> = &'e mut dyn FnMut(Entry<'a>) -> Result<bool>;
+
+/// One peptidoform on its way to a worker, and from there to the writer.
+struct Queued<'a> {
+    peptide: Cow<'a, Peptide>,
+    /// Never empty.
     charges: Vec<i64>,
+    proteins: Proteins<'a>,
     decoy: bool,
-    /// First group ID of this peptidoform's charge block; see `PredictedPeptide::decoy_group`.
-    decoy_group_base: Option<usize>,
+    generated: bool,
+    /// The group of the first charge; the others follow. A target and its decoy have the same.
+    group: Option<usize>,
 }
 
-struct PredictedPeptide {
-    source: PeptideRef,
-    /// Kept past prediction because it is what each format spells its own way; carrying a
-    /// rendered string instead would put one format's spelling on a format-neutral record.
-    peptide: Peptide,
-    predictions: Vec<Prediction>,
-    decoy: bool,
-    /// First group ID of this peptidoform's charge block; see `decoy_group`.
-    decoy_group_base: Option<usize>,
-}
-
-impl PredictedPeptide {
-    /// The competition group for one of this peptidoform's charge states.
-    ///
-    /// A pair is two precursors: a search scores `PEPTIDEK/2` against its own decoy, never
-    /// against `PEPTIDEK/3`'s. Each peptidoform owns a block of consecutive IDs, one per charge
-    /// it is predicted at, and a target and its decoy read the same block at the same offset:
-    /// they share one charge list, because a decoy has its target's mass.
-    fn decoy_group(&self, charge_index: usize) -> Option<usize> {
-        self.decoy_group_base.map(|base| base + charge_index)
-    }
-}
+type Predicted<'a> = (Queued<'a>, Vec<Prediction>);
 
 /// Validate one prediction and cap its transition list.
 fn spectrum_row<'a>(
-    item: &'a PredictedPeptide,
-    prediction: &'a Prediction,
+    item: &'a Queued<'_>,
     charge_index: usize,
-    max_fragments: Option<usize>,
-) -> Result<SpectrumRow<'a>> {
-    make_spectrum_row(
-        SpectrumIdentity {
-            stripped: Residues::target(&item.peptide.sequence),
-            proteins: item.source.proteins(item.decoy),
-            peptide: &item.peptide,
-            decoy: item.decoy,
-            decoy_group: item.decoy_group(charge_index),
-        },
-        prediction,
-        max_fragments,
-    )
-}
-
-pub(crate) struct SpectrumIdentity<'a> {
-    pub stripped: Residues<'a>,
-    pub proteins: ProteinGroup<'a>,
-    pub peptide: &'a Peptide,
-    pub decoy: bool,
-    pub decoy_group: Option<usize>,
-}
-
-pub(crate) fn make_spectrum_row<'a>(
-    identity: SpectrumIdentity<'a>,
     prediction: &'a Prediction,
     max_fragments: Option<usize>,
 ) -> Result<SpectrumRow<'a>> {
@@ -661,12 +628,12 @@ pub(crate) fn make_spectrum_row<'a>(
         });
     }
     Ok(SpectrumRow {
-        stripped: identity.stripped,
-        proteins: identity.proteins,
-        peptide: identity.peptide,
+        stripped: &item.peptide.sequence,
+        proteins: ProteinGroup::new(&item.proteins, item.generated),
+        peptide: &item.peptide,
         proforma,
-        decoy: identity.decoy,
-        decoy_group: identity.decoy_group,
+        decoy: item.decoy,
+        decoy_group: item.group.map(|group| group + charge_index),
         charge,
         precursor_mz: prediction.precursor_mz,
         neutral_mass: (prediction.precursor_mz - msspeculator_core::chem::PROTON) * charge as f64,
@@ -677,12 +644,12 @@ pub(crate) fn make_spectrum_row<'a>(
     })
 }
 
-fn predict_batch(
+fn predict_batch<'a>(
     artifact: &Artifact,
     context: &PreparedContext,
     min_intensity: f64,
-    batch: Vec<PendingPeptide>,
-) -> Result<Vec<PredictedPeptide>> {
+    batch: Vec<Queued<'a>>,
+) -> Result<Vec<Predicted<'a>>> {
     // Each peptidoform's charges are listed together, so the predictor encodes it once.
     let precursor_count = batch.iter().map(|item| item.charges.len()).sum();
     let mut precursors: Vec<Precursor<'_>> = Vec::with_capacity(precursor_count);
@@ -696,18 +663,13 @@ fn predict_batch(
     }
     let predictions = predict_precursors(artifact, &precursors, context, min_intensity)?;
     assert_eq!(predictions.len(), precursor_count);
-    // Handed back in the order they were asked for, so each peptidoform takes the next
-    // `charges.len()` of them. The peptides were only borrowed for the call, so each one survives
-    // to be handed on: a sink spells its own peptidoform, and nothing has to be rendered twice.
+    // In the order asked for, so each peptidoform takes the next `charges.len()` of them.
     let mut predictions = predictions.into_iter();
-    let predicted: Vec<PredictedPeptide> = batch
+    let predicted = batch
         .into_iter()
-        .map(|item| PredictedPeptide {
-            predictions: predictions.by_ref().take(item.charges.len()).collect(),
-            source: item.source,
-            peptide: item.peptide,
-            decoy: item.decoy,
-            decoy_group_base: item.decoy_group_base,
+        .map(|item| {
+            let own = predictions.by_ref().take(item.charges.len()).collect();
+            (item, own)
         })
         .collect();
     assert!(predictions.next().is_none());
@@ -717,18 +679,15 @@ fn predict_batch(
 fn write_predicted_batch(
     sink: &mut dyn LibrarySink,
     stats: &mut LibraryStats,
-    batch: &[PredictedPeptide],
+    batch: &[Predicted<'_>],
     max_fragments: Option<usize>,
     precursor_mz_range: Option<PrecursorMzRange>,
 ) -> Result<()> {
-    for item in batch {
-        // Predictions come back one per requested charge, in the order they were requested, so
-        // the position here is the offset into the peptidoform's pair block.
-        for (charge_index, prediction) in item.predictions.iter().enumerate() {
-            let row = spectrum_row(item, prediction, charge_index, max_fragments)?;
-            // The producer's filter, checked again on what the model reports. Targets only: the
-            // range is decided on the target's m/z, and a decoy's sums its residues in another
-            // order, so it can differ from its target's in the last bit.
+    for (item, predictions) in batch {
+        for (charge_index, prediction) in predictions.iter().enumerate() {
+            let row = spectrum_row(item, charge_index, prediction, max_fragments)?;
+            // Targets only: a decoy sums the same residues in another order, so its m/z can differ
+            // from its target's in the last bit.
             if let Some(range) = precursor_mz_range {
                 if !row.decoy {
                     assert!(
@@ -749,26 +708,107 @@ fn write_predicted_batch(
     Ok(())
 }
 
-/// Bucket one peptidoform by length, dispatching the bucket once it is a full batch.
-///
-/// A send failure means every worker has gone, which happens when the writer thread has already
-/// failed. Reported as `false` rather than an error, so the producer can stop and let the join
-/// surface the real one instead of this symptom of it.
-fn queue_pending(
-    pending: &mut BTreeMap<usize, Vec<PendingPeptide>>,
-    work_tx: &mpsc::SyncSender<Option<Vec<PendingPeptide>>>,
-    item: PendingPeptide,
-) -> bool {
-    let length = item.peptide.sequence.len();
-    let ready = {
-        let bucket = pending.entry(length).or_default();
+/// Peptidoforms waiting for a full batch of their length.
+struct Queue<'a> {
+    pending: BTreeMap<usize, Vec<Queued<'a>>>,
+    work_tx: mpsc::SyncSender<Vec<Queued<'a>>>,
+}
+
+impl<'a> Queue<'a> {
+    /// `false` when every worker has gone, which happens once the writer has failed. Its error is
+    /// the one to report, so this is none.
+    fn push(&mut self, item: Queued<'a>) -> bool {
+        let bucket = self.pending.entry(item.peptide.sequence.len()).or_default();
         bucket.push(item);
-        (bucket.len() >= INFERENCE_BATCH_SIZE).then(|| std::mem::take(bucket))
-    };
-    match ready {
-        Some(batch) => work_tx.send(Some(batch)).is_ok(),
-        None => true,
+        bucket.len() < INFERENCE_BATCH_SIZE || self.work_tx.send(std::mem::take(bucket)).is_ok()
     }
+
+    fn flush(self) {
+        for batch in self.pending.into_values().filter(|batch| !batch.is_empty()) {
+            if self.work_tx.send(batch).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// Precursors that were not predicted.
+#[derive(Default)]
+struct Left {
+    outside_mz_range: usize,
+    without_decoy: usize,
+}
+
+/// Give every target its decoy and queue both.
+fn queue_entries<'a>(
+    decoys: Decoys,
+    supply: &Supply<'_>,
+    feed: impl FnOnce(Emit<'_, 'a>) -> Result<()>,
+    work_tx: mpsc::SyncSender<Vec<Queued<'a>>>,
+) -> Result<Left> {
+    let mut queue = Queue {
+        pending: BTreeMap::new(),
+        work_tx,
+    };
+    let mut orders = DecoyOrders::new(decoys, supply.stats.peptides, supply.taken);
+    let mut next_group = 1;
+    let mut left = Left::default();
+    feed(&mut |entry| {
+        let wants_decoy = entry.role == Role::Target && decoys != Decoys::None;
+        let order = wants_decoy
+            .then(|| orders.find(&entry.peptide.sequence))
+            .flatten();
+        // Shared with the decoy, which has the same mass.
+        let charges = precursor_charges(&entry.peptide, entry.charges, supply.mz_range)?;
+        left.outside_mz_range +=
+            (entry.charges.len() - charges.len()) * (1 + usize::from(order.is_some()));
+        if charges.is_empty() {
+            return Ok(true);
+        }
+        // Numbered even when the target gets no decoy, so it differs from one in a library
+        // without decoys.
+        let group = entry.group.or_else(|| {
+            (decoys != Decoys::None).then(|| {
+                next_group += charges.len();
+                next_group - charges.len()
+            })
+        });
+        let is_listed = |decoy: &Peptide| {
+            !supply.listed.is_empty()
+                && charges.iter().any(|&charge| {
+                    let precursor = (decoy.modified_sequence(), charge);
+                    supply.listed.contains(&precursor)
+                })
+        };
+        let decoy = order
+            .map(|order| reorder_peptide(&entry.peptide, order))
+            .filter(|decoy| !is_listed(decoy));
+        if wants_decoy && decoy.is_none() {
+            left.without_decoy += charges.len();
+        }
+        if let (Some(decoy), Some(_)) = (&decoy, supply.mz_range) {
+            assert_same_mass(&entry.peptide, decoy)?;
+        }
+        let decoy = decoy.map(|decoy| Queued {
+            peptide: Cow::Owned(decoy),
+            charges: charges.clone(),
+            proteins: entry.proteins,
+            decoy: true,
+            generated: true,
+            group,
+        });
+        let target = Queued {
+            peptide: entry.peptide,
+            charges,
+            proteins: entry.proteins,
+            decoy: entry.role == Role::Decoy,
+            generated: false,
+            group,
+        };
+        Ok(queue.push(target) && decoy.is_none_or(|decoy| queue.push(decoy)))
+    })?;
+    queue.flush();
+    Ok(left)
 }
 
 /// Generate a library and hand every spectrum to `sink`.
@@ -865,9 +905,6 @@ pub fn write_library(request: &LibraryRequest<'_>, file: &LibraryFile<'_>) -> Re
 }
 
 /// The whole job, with the output half optional.
-///
-/// Returns the provenance alongside the counts because the sidecar needs both, and resolving it
-/// twice would let the copy inside the library disagree with the copy beside it.
 fn run_library(
     request: &LibraryRequest<'_>,
     output: Option<Output>,
@@ -903,250 +940,158 @@ fn run_fasta(
     output: Option<Output>,
     make_sink: impl FnOnce(&LibraryProvenance) -> Result<Box<dyn LibrarySink>>,
 ) -> Result<(LibraryStats, LibraryProvenance)> {
-    let LibraryRules {
-        fixed: fixed_rules,
-        variable: variable_rules,
-        label_states,
-    } = library_rules(modifications.fixed, modifications.variable)?;
+    let rules = library_rules(modifications.fixed, modifications.variable)?;
     let reporter = Reporter::new(request.progress);
-    let digest_started = Instant::now();
-    let digest = Arc::new(Digest::read(fasta, digestion, &reporter)?);
+    let started = Instant::now();
+    let digest = Digest::read(fasta, digestion, &reporter)?;
     let Some(longest) = digest.longest() else {
         bail!("FASTA digest produced no peptides");
     };
-    let digest_elapsed = digest_started.elapsed();
-    // The denominator for the rest of the build. Peptides rather than precursors: a peptide's
-    // precursor count depends on how many modified forms it turns out to have, which is only
-    // known once it is enumerated, and a total that is still being discovered is no total at all.
-    let total_peptides = digest.peptides() as u64;
-    // Announced, not measured: reading an artifact is one call that reports nothing on the way
-    // through, so a zero total is the truthful spelling and a renderer shows the label alone.
-    reporter.at(Phase::Loading, 0, 0);
-    // Clocked separately for the same reason the other two are clocked separately: loading scales
-    // on the artifact and on whether the page cache is cold, neither of which has anything to do
-    // with the proteome or the precursor count. Billed to the phase the callback already named,
-    // so the three durations are disjoint and sum to the build.
-    let load_started = Instant::now();
-    let LoadedModel {
-        artifact,
-        digest: model_digest,
-        context,
-    } = load_model(&request.prediction)?;
-    let load_elapsed = load_started.elapsed();
-    let limits = &artifact.meta.config;
+    let stats = LibraryStats {
+        proteins: digest.proteins(),
+        peptides: digest.len(),
+        digest: started.elapsed(),
+        ..LibraryStats::default()
+    };
+    let model = load_model(&request.prediction, &reporter)?;
+    let limits = &model.artifact.meta.config;
     limits.check_charge(precursors.max_charge)?;
     limits
         .check_length(longest.len())
         .with_context(|| format!("cannot predict {longest}"))?;
-    let predict_started = Instant::now();
-    // The opening update, before the threads start and before provenance hashes the inputs. The
-    // in-loop report below only fires once a peptide has been enumerated, so a build small enough
-    // to finish inside one report interval would otherwise go from invisible to 100% in one step.
-    reporter.at(Phase::Predicting, 0, total_peptides);
-    let charges = (precursors.min_charge..=precursors.max_charge).collect::<Vec<_>>();
-    let stats = LibraryStats {
-        proteins: digest.proteins(),
-        peptides: digest.peptides(),
-        ..LibraryStats::default()
+    let charges: Vec<i64> = (precursors.min_charge..=precursors.max_charge).collect();
+    let supply = Supply {
+        stats,
+        mz_range: precursors.mz_range,
+        taken: &|_, decoy| digest.contains(decoy),
+        listed: &HashSet::new(),
     };
-
-    let worker_count = std::env::var("PEPDISTILL_WORKERS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|&value| value > 0)
-        .or_else(|| {
-            thread::available_parallelism()
-                .ok()
-                .map(|n| n.get().saturating_sub(1).max(1))
-        })
-        .unwrap_or(1);
-    let queue_capacity = worker_count * 2;
-    let (work_tx, work_rx) = mpsc::sync_channel::<Option<Vec<PendingPeptide>>>(queue_capacity);
-    let work_rx = Arc::new(Mutex::new(work_rx));
-    let (result_tx, result_rx) =
-        mpsc::sync_channel::<Result<Vec<PredictedPeptide>>>(queue_capacity);
-    let artifact = Arc::new(artifact);
-
-    // Copied out of the request before the threads start: the writer closure is `move`, so
-    // borrowing the request there would outlive it.
-    let max_fragments = request.prediction.max_fragments;
-    let precursor_mz_range = precursors.mz_range;
-    // Resolved before the first spectrum because an mzSpecLib header carries it, and a header is
-    // the first thing on the stream. The sidecar reuses the same value, so the copy bundled in
-    // the library and the copy beside it are the same copy.
-    let provenance = resolve_provenance(request, output, &artifact, &model_digest)?;
-    // Everything that can fail on the way in has now run, so this is the first thing to touch the
-    // filesystem. The header goes out here too, on this thread: it is the first bytes on the
-    // stream either way, and writing it before the spawn means a broken header is an error from
-    // this call rather than a panic reported by a joined thread.
-    let mut sink = make_sink(&provenance)?;
-    sink.header(&provenance)?;
-    let writer_handle = thread::spawn(move || -> Result<LibraryStats> {
-        let mut stats = stats;
-        for result in result_rx {
-            write_predicted_batch(
-                sink.as_mut(),
-                &mut stats,
-                &result?,
-                max_fragments,
-                precursor_mz_range,
-            )?;
-        }
-        sink.finish()?;
-        Ok(stats)
-    });
-
-    let mut worker_handles = Vec::with_capacity(worker_count);
-    for _ in 0..worker_count {
-        let work_rx = Arc::clone(&work_rx);
-        let result_tx = result_tx.clone();
-        let artifact = Arc::clone(&artifact);
-        let context = context.clone();
-        let min_intensity = request.prediction.min_intensity;
-        worker_handles.push(thread::spawn(move || loop {
-            let work = work_rx.lock().expect("work queue mutex poisoned").recv();
-            match work {
-                Ok(Some(batch)) => {
-                    let result = predict_batch(&artifact, &context, min_intensity, batch);
-                    if result_tx.send(result).is_err() {
-                        break;
+    run_supply(
+        request,
+        supply,
+        model,
+        &reporter,
+        output,
+        make_sink,
+        |emit| {
+            for (done, (sequence, proteins)) in digest.peptides().enumerate() {
+                reporter.at(Phase::Predicting, done as u64, digest.len() as u64);
+                for peptide in modified_forms(sequence, &rules, modifications.max_variable)? {
+                    let entry = Entry {
+                        peptide: Cow::Owned(peptide),
+                        charges: &charges,
+                        proteins,
+                        group: None,
+                        role: Role::Target,
+                    };
+                    if !emit(entry)? {
+                        return Ok(());
                     }
                 }
-                Ok(None) | Err(_) => break,
             }
-        }));
-    }
-    // The producer keeps only the sender. Holding a receiver here too would mean `send` never
-    // reports a disconnect, so a writer that failed would leave every worker gone, the queue
-    // undrained, and this thread blocked on a full channel forever: a build that hangs silently
-    // instead of reporting the error it already has.
-    drop(work_rx);
+            Ok(())
+        },
+    )
+}
 
-    let generate_decoys = request.decoys != Decoys::None;
-    let mut digest_decoys = DigestDecoys::new(request.decoys, &digest);
-    let mut skipped_decoys = 0usize;
-    let mut next_decoy_group = 1usize;
-    let mut precursors_outside_mz_range = 0usize;
-    let mut pending: BTreeMap<usize, Vec<PendingPeptide>> = BTreeMap::new();
-    let mut peptides_done = 0u64;
-    // Set when the workers have gone, which only happens once the writer has failed. The producer
-    // stops enumerating and falls through to the joins, where that failure is waiting.
-    let mut consumers_gone = false;
-    for source in peptides(&digest) {
-        let sequence = source.residues();
-        let target_forms = modified_forms(
-            sequence,
-            &fixed_rules,
-            &variable_rules,
-            modifications.max_variable,
-            &label_states,
-        )?;
-        let decoy_order = digest_decoys.order(sequence);
-        for peptide in target_forms {
-            // Decided on the target alone and shared with its decoy, which has the same residues
-            // and modifications and so the same mass: one charge list keeps the pair's group IDs
-            // aligned by construction rather than by a second, equal computation.
-            let form_charges = precursor_charges(&peptide, &charges, precursor_mz_range)?;
-            let outside = charges.len() - form_charges.len();
-            precursors_outside_mz_range += outside * (1 + usize::from(decoy_order.is_some()));
-            // A form with no precursor in the range costs nothing: no encode, no head pass.
-            if form_charges.is_empty() {
-                continue;
+/// Predict and write what `feed` emits, with its decoys. Entries of one stripped sequence have to
+/// come together. `make_sink` runs once everything that can refuse the input has.
+///
+/// This thread feeds the workers, and they feed the writer. The bounded queues keep a FASTA's
+/// peptidoforms from piling up.
+pub(crate) fn run_supply<'a>(
+    request: &LibraryRequest<'_>,
+    supply: Supply<'_>,
+    model: LoadedModel,
+    reporter: &Reporter<'_>,
+    output: Option<Output>,
+    make_sink: impl FnOnce(&LibraryProvenance) -> Result<Box<dyn LibrarySink>>,
+    feed: impl FnOnce(Emit<'_, 'a>) -> Result<()>,
+) -> Result<(LibraryStats, LibraryProvenance)> {
+    let started = Instant::now();
+    let total = supply.stats.peptides as u64;
+    reporter.at(Phase::Predicting, 0, total);
+    let provenance = resolve_provenance(request, output, &model.artifact, &model.digest)?;
+    let mut sink = make_sink(&provenance)?;
+    sink.header(&provenance)?;
+
+    let worker_count = worker_count();
+    let (work_tx, work_rx) = mpsc::sync_channel::<Vec<Queued<'a>>>(worker_count * 2);
+    let work_rx = Arc::new(Mutex::new(work_rx));
+    let (result_tx, result_rx) = mpsc::sync_channel(worker_count * 2);
+    let PredictionSettings {
+        min_intensity,
+        max_fragments,
+        ..
+    } = request.prediction;
+    let mz_range = supply.mz_range;
+    let mut stats = supply.stats.clone();
+    let (mut stats, left) = thread::scope(|scope| {
+        let writer = scope.spawn(move || -> Result<LibraryStats> {
+            for batch in result_rx {
+                let batch: Vec<Predicted<'_>> = batch?;
+                write_predicted_batch(sink.as_mut(), &mut stats, &batch, max_fragments, mz_range)?;
             }
-            // A block per modified form, one ID per charge it is predicted at, since each
-            // precursor is its own target/decoy pair. Assigned even when the decoy is skipped, so
-            // a target-only collision group stays distinguishable from a library built without
-            // decoys.
-            let decoy_group_base = generate_decoys.then(|| {
-                let base = next_decoy_group;
-                next_decoy_group += form_charges.len();
-                base
-            });
-            let decoy = decoy_order.as_ref().map(|order| order.apply(&peptide));
-            if decoy.is_none() {
-                skipped_decoys += form_charges.len();
-            }
-            if let (Some(decoy), Some(_)) = (&decoy, precursor_mz_range) {
-                assert_same_mass(&peptide, decoy)?;
-            }
-            consumers_gone |= !queue_pending(
-                &mut pending,
-                &work_tx,
-                PendingPeptide {
-                    source: source.clone(),
-                    peptide,
-                    charges: form_charges.clone(),
-                    decoy: false,
-                    decoy_group_base,
-                },
-            );
-            if let Some(decoy) = decoy {
-                consumers_gone |= !queue_pending(
-                    &mut pending,
-                    &work_tx,
-                    PendingPeptide {
-                        source: source.clone(),
-                        peptide: decoy,
-                        charges: form_charges,
-                        decoy: true,
-                        decoy_group_base,
-                    },
-                );
-            }
+            sink.finish()?;
+            Ok(stats)
+        });
+        let workers: Vec<_> = (0..worker_count)
+            .map(|_| {
+                let work_rx = Arc::clone(&work_rx);
+                let result_tx = result_tx.clone();
+                let (artifact, context) = (&model.artifact, &model.context);
+                scope.spawn(move || loop {
+                    let work = work_rx.lock().expect("work queue mutex poisoned").recv();
+                    let Ok(batch) = work else { break };
+                    let predicted = predict_batch(artifact, context, min_intensity, batch);
+                    if result_tx.send(predicted).is_err() {
+                        break;
+                    }
+                })
+            })
+            .collect();
+        // With a receiver left here, `send` would never report that the workers have gone, and a
+        // failed writer would leave this thread blocked on a full queue.
+        drop(work_rx);
+        drop(result_tx);
+        let left = queue_entries(request.decoys, &supply, feed, work_tx);
+        for worker in workers {
+            let joined = worker.join();
+            joined.map_err(|_| anyhow::anyhow!("inference worker panicked"))?;
         }
-        peptides_done += 1;
-        // Held below the total, because the producer runs ahead of the workers: it knows what has
-        // been enumerated, never what has been written. Only the update after the join is entitled
-        // to say the phase is done.
-        reporter.at(
-            Phase::Predicting,
-            peptides_done.min(total_peptides - 1),
-            total_peptides,
+        let written = writer.join();
+        let stats = written.map_err(|_| anyhow::anyhow!("library writer panicked"))??;
+        anyhow::Ok((stats, left?))
+    })?;
+    if left.without_decoy > 0 {
+        eprintln!(
+            "warning: skipped {} generated decoys with no collision-free {} candidate; targets remain in the library",
+            left.without_decoy,
+            request.decoys.method()
         );
-        if consumers_gone {
-            break;
-        }
     }
-    if !consumers_gone {
-        for batch in pending.into_values().filter(|batch| !batch.is_empty()) {
-            if work_tx.send(Some(batch)).is_err() {
-                break;
-            }
-        }
-        for _ in 0..worker_count {
-            if work_tx.send(None).is_err() {
-                break;
-            }
-        }
-    }
-    drop(work_tx);
-    for handle in worker_handles {
-        handle
-            .join()
-            .map_err(|_| anyhow::anyhow!("inference worker panicked"))?;
-    }
-    drop(result_tx);
-    let mut stats = writer_handle
-        .join()
-        .map_err(|_| anyhow::anyhow!("library writer panicked"))??;
-    // A reversal is skipped silently: it is one known sequence that is already a target.
-    if matches!(request.decoys, Decoys::Shuffle { seed: _ }) {
-        warn_skipped(skipped_decoys, request.decoys);
-    }
-    assert_eq!(stats.precursors_outside_mz_range, 0);
-    stats.precursors_outside_mz_range = precursors_outside_mz_range;
-    stats.digest = digest_elapsed;
-    stats.load = load_elapsed;
-    stats.predict = predict_started.elapsed();
-    // The closing update, after the join rather than after the last peptide was queued: the
-    // producer runs a bounded distance ahead of the workers, so a bar that reached 100% when
-    // enumeration ended would claim the library was finished while it was still being written.
-    reporter.at(Phase::Predicting, total_peptides, total_peptides);
+    stats.precursors_outside_mz_range = left.outside_mz_range;
+    stats.load = model.elapsed;
+    stats.predict = started.elapsed();
+    // Only now, since this thread runs ahead of the workers and the writer.
+    reporter.at(Phase::Predicting, total, total);
     Ok((stats, provenance))
 }
 
+fn worker_count() -> usize {
+    std::env::var("PEPDISTILL_WORKERS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|&value| value > 0)
+        .or_else(|| {
+            let cores = thread::available_parallelism().ok()?;
+            Some(cores.get().saturating_sub(1).max(1))
+        })
+        .unwrap_or(1)
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::progress::Progress;
     use crate::scratch::Scratch;
@@ -1211,7 +1156,7 @@ mod tests {
         scratch
     }
 
-    fn fasta_request(path: &Path) -> LibraryRequest<'_> {
+    pub(crate) fn fasta_request(path: &Path) -> LibraryRequest<'_> {
         LibraryRequest {
             source: Source::Fasta {
                 path,
@@ -1244,7 +1189,16 @@ mod tests {
         }
     }
 
-    fn file(out: &Path) -> LibraryFile<'_> {
+    /// Proforma, charge, decoy flag and group ID of everything the request gives, sorted.
+    pub(crate) fn pairs(request: &LibraryRequest<'_>) -> Vec<(String, i64, bool, Option<usize>)> {
+        let collected = Arc::new(Mutex::new(Collected::default()));
+        stream_library(request, CollectingSink(Arc::clone(&collected))).unwrap();
+        let mut pairs = std::mem::take(&mut collected.lock().unwrap().pairs);
+        pairs.sort();
+        pairs
+    }
+
+    pub(crate) fn file(out: &Path) -> LibraryFile<'_> {
         LibraryFile {
             out,
             config_out: None,
@@ -1501,11 +1455,7 @@ mod tests {
             let mut request = ranged_request(fasta.path(), &variable, None);
             request.decoys = Decoys::Shuffle { seed: 7 };
             request.fasta_mut().0.min_length = 5;
-            let collected = Arc::new(Mutex::new(Collected::default()));
-            stream_library(&request, CollectingSink(Arc::clone(&collected))).unwrap();
-            let mut pairs = std::mem::take(&mut collected.lock().unwrap().pairs);
-            pairs.sort();
-            pairs
+            pairs(&request)
         };
         let rows = build();
         assert_eq!(rows, build());
@@ -1571,7 +1521,6 @@ mod tests {
     /// The targets and decoys a build of `tiny_fasta` (PEPTIDEMR, charge 2) writes, sorted.
     fn labelled_build(fixed: &[String], variable: &[String], max_variable: usize) -> Vec<String> {
         let fasta = tiny_fasta();
-        let collected = Arc::new(Mutex::new(Collected::default()));
         let mut request = fasta_request(fasta.path());
         request.decoys = Decoys::PseudoReverse;
         *request.fasta_mut().1 = Modifications {
@@ -1579,11 +1528,7 @@ mod tests {
             variable,
             max_variable,
         };
-        stream_library(&request, CollectingSink(Arc::clone(&collected))).unwrap();
-        let mut rows: Vec<String> = collected
-            .lock()
-            .unwrap()
-            .pairs
+        let mut rows: Vec<String> = pairs(&request)
             .iter()
             .map(|(proforma, _, decoy, _)| {
                 format!("{proforma}{}", if *decoy { " decoy" } else { "" })
@@ -1786,26 +1731,9 @@ mod tests {
     }
 
     #[test]
-    fn pseudo_reverse_moves_residue_modifications_with_their_residue() {
-        let peptide = Peptide::new(
-            "PEPTIDEK".into(),
-            vec![(
-                Site::Residue(2),
-                msspeculator_core::proforma::parse_descriptor("UNIMOD:35").unwrap(),
-            )],
-        );
-        let decoy = pseudo_reverse_peptide(&peptide);
-        assert_eq!(decoy.sequence, "PEDITPEK");
-        assert_eq!(decoy.mods[0].0, Site::Residue(5));
-        assert_eq!(decoy.modified_sequence(), "PEDITP[UNIMOD:35]EK");
-    }
-
-    #[test]
     fn modifications_land_on_the_sites_they_target() {
-        let fixed = vec![parse_modification_rule("C[UNIMOD:4]").unwrap()];
-        let variable = vec![parse_modification_rule("M[UNIMOD:35]").unwrap()];
-        let forms =
-            modified_forms("ACDM", &fixed, &variable, 1, &[IsotopeLabels::NATURAL]).unwrap();
+        let rules = library_rules(&["C[UNIMOD:4]".into()], &["M[UNIMOD:35]".into()]).unwrap();
+        let forms = modified_forms("ACDM", &rules, 1).unwrap();
         assert_eq!(forms[1].modified_sequence(), "AC[UNIMOD:4]DM[UNIMOD:35]");
         assert_eq!(
             crate::diann::modified_peptide(&forms[1]),
@@ -1816,12 +1744,9 @@ mod tests {
 
     #[test]
     fn enumerates_cyspat_phospho_and_oxidation_with_one_global_cap() {
-        let variable = [
-            parse_modification_rule("C[UNIMOD:2057]").unwrap(),
-            parse_modification_rule("STY[UNIMOD:21]").unwrap(),
-            parse_modification_rule("M[UNIMOD:35]").unwrap(),
-        ];
-        let forms = modified_forms("ACSM", &[], &variable, 3, &[IsotopeLabels::NATURAL]).unwrap();
+        let variable = ["C[UNIMOD:2057]", "STY[UNIMOD:21]", "M[UNIMOD:35]"].map(String::from);
+        let rules = library_rules(&[], &variable).unwrap();
+        let forms = modified_forms("ACSM", &rules, 3).unwrap();
         // Three independently eligible sites -> C(3,0)+C(3,1)+C(3,2)+C(3,3).
         assert_eq!(forms.len(), 8);
         assert!(forms.iter().any(

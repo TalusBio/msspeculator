@@ -11,8 +11,9 @@ use serde_json::json;
 mod diagnostics;
 mod progress;
 use msspeculator_inference::{
-    check_against, library, sidecar_path, write_library, LibraryCheck, LibraryFile, LibraryFlags,
-    LibraryProvenance, LibraryRequest, LibrarySettings, PredictionSettings, Settings, Source,
+    check_against, library, sidecar_path, write_library, LibraryCheck, LibraryFile,
+    LibraryProvenance, LibraryRequest, LibrarySettings, PredictionOptions, PredictionSettings,
+    ResolvedPrediction, Settings, Source,
 };
 
 #[derive(Parser)]
@@ -29,11 +30,9 @@ struct Cli {
 enum Command {
     /// Predict one peptide and print one JSON object.
     Predict(PredictArgs),
-    /// Build a spectral library from a FASTA or charged peptide TSV.
-    ///
-    /// Boxed because it carries far more options than any other command, and an enum is as
-    /// large as its largest variant.
-    Library(Box<LibraryArgs>),
+    /// Build a spectral library from a FASTA or from a list of peptides.
+    #[command(subcommand)]
+    Library(LibraryCommand),
     /// Run a built-in model health panel and write diagnostic artifacts.
     RunDoctor(DoctorArgs),
     /// Fit the acquisition context that best explains a published spectral library.
@@ -184,18 +183,50 @@ struct PredictArgs {
     min_intensity: f64,
 }
 
+/// Boxed, since an enum is as large as its largest variant.
+#[derive(Subcommand)]
+enum LibraryCommand {
+    /// Digest a FASTA and predict its peptides.
+    Fasta(Box<FastaArgs>),
+    /// Predict exactly the peptides and charges of a TSV.
+    Peptides(Box<PeptidesArgs>),
+}
+
 #[derive(clap::Args)]
 #[command(mut_args(|arg| LibrarySettings::default().show_default(arg)))]
-struct LibraryArgs {
+struct FastaArgs {
+    /// FASTA to digest.
+    #[arg(value_name = "PATH")]
+    path: PathBuf,
     #[command(flatten)]
-    library: LibraryFlags,
+    settings: LibrarySettings,
+    #[command(flatten)]
+    run: RunArgs,
+}
+
+#[derive(clap::Args)]
+#[command(mut_args(|arg| LibrarySettings::default().show_default(arg)))]
+struct PeptidesArgs {
+    /// TSV with columns `proforma`, which includes the charge (`PEPC[UNIMOD:4]IDEK/2`), and
+    /// `protein_ids`; optionally `decoy` and `decoy_group`.
+    #[arg(value_name = "PATH")]
+    path: PathBuf,
+    #[command(flatten)]
+    settings: PredictionOptions,
+    #[command(flatten)]
+    run: RunArgs,
+}
+
+/// What both ways to build a library take.
+#[derive(clap::Args)]
+struct RunArgs {
     /// Override the artifact activation for a controlled inference benchmark.
     #[arg(long, value_name = "ACTIVATION")]
     activation: Option<String>,
     #[command(flatten)]
     context: ContextArgs,
-    /// Output path. Peptide TSV input requires `.mzspeclib.txt` or `.mzspeclib` (optionally `.gz`).
-    /// FASTA input also supports DIA-NN TSV for other suffixes.
+    /// Output path. `.mzspeclib.txt` and `.mzspeclib` select mzSpecLib; from a FASTA, any other
+    /// suffix selects DIA-NN TSV. Add `.gz` to compress.
     #[arg(long)]
     out: PathBuf,
     /// Where to write the resolved-configuration sidecar. Defaults to `<out>.config.json`.
@@ -378,7 +409,7 @@ fn run_predict(args: PredictArgs) -> Result<()> {
     Ok(())
 }
 
-impl LibraryArgs {
+impl RunArgs {
     /// Written by default: a library whose settings live only in a shell history cannot be
     /// regenerated. `--no-config-out` is the explicit opt out, and clap already refuses it
     /// together with `--config-out`.
@@ -422,7 +453,7 @@ fn report_overwrite(path: &Path, sidecar: Option<&Path>, expected: &Settings) {
     }
 }
 
-fn run_library(args: LibraryArgs) -> Result<()> {
+fn run_library(source: Source<'_>, prediction: &ResolvedPrediction, args: &RunArgs) -> Result<()> {
     let config_out = args.sidecar_path();
     let line = progress::ProgressLine::for_stderr(!args.no_progress);
     let report = |progress| line.update(progress);
@@ -432,14 +463,8 @@ fn run_library(args: LibraryArgs) -> Result<()> {
     let overwrite = |provenance: &LibraryProvenance| {
         report_overwrite(&args.out, config_out.as_deref(), &provenance.settings);
     };
-    let settings = args.library.settings().resolve()?;
-    let source = match (&args.library.fasta, &args.library.peptides) {
-        (Some(fasta), None) => settings.fasta(fasta),
-        (None, Some(peptides)) => Source::Table(peptides),
-        (None, None) | (Some(_), Some(_)) => unreachable!("clap requires one sequence source"),
-    };
     let ms_context = args.context.ms_context();
-    let request = settings.request(source);
+    let request = prediction.request(source);
     let stats = write_library(
         &LibraryRequest {
             prediction: PredictionSettings {
@@ -516,7 +541,15 @@ fn run_doctor(args: DoctorArgs) -> Result<()> {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Predict(args) => run_predict(args),
-        Command::Library(args) => run_library(*args),
+        Command::Library(LibraryCommand::Fasta(args)) => {
+            let LibrarySettings { digest, prediction } = args.settings;
+            let digest = digest.resolve()?;
+            run_library(digest.fasta(&args.path), &prediction.resolve()?, &args.run)
+        }
+        Command::Library(LibraryCommand::Peptides(args)) => {
+            let source = Source::Table(&args.path);
+            run_library(source, &args.settings.resolve()?, &args.run)
+        }
         Command::RunDoctor(args) => run_doctor(args),
         Command::FitContext(args) => run_fit_context(args),
     }
@@ -572,21 +605,17 @@ mod tests {
         run_predict(args).unwrap();
     }
 
-    /// The global-label form is discoverable from `library --help`, not only from the README.
+    /// The global-label form is discoverable from `library fasta --help`, not only from the README.
     #[test]
     fn library_help_shows_global_label_rules() {
         use clap::CommandFactory;
         let mut command = Cli::command();
         let library = command
             .find_subcommand_mut("library")
-            .expect("library subcommand");
+            .and_then(|library| library.find_subcommand_mut("fasta"))
+            .expect("library fasta subcommand");
         let help = library.render_long_help().to_string();
-        for expected in [
-            "--variable-mod '<15N>'",
-            "`<13C>`, `<15N>`, `<18O>`, `<D>`",
-            "does not count toward `--max-variable-mods`",
-            "Variable global labels do not count toward it",
-        ] {
+        for expected in ["`TARGETS[MOD]`", "`<13C>`, `<15N>`, `<18O>`, `<D>`"] {
             assert!(
                 help.contains(expected),
                 "{expected:?} missing from:\n{help}"

@@ -1,7 +1,7 @@
 //! Build a library from a list of peptides, read from a TSV or already in memory.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -10,16 +10,12 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use msspeculator_core::builtin::digest_bytes;
 use msspeculator_core::peptide::Peptide;
-use msspeculator_core::{predict_precursors, Precursor};
 
-use crate::decoy::{reorder_peptide, seed_for, shuffle_order, warn_skipped, SHUFFLE_ATTEMPTS};
-use crate::library::{
-    load_model, make_spectrum_row, LibrarySink, LibraryStats, LoadedModel, SpectrumIdentity,
-};
+use crate::library::{load_model, run_supply, Entry, LibrarySink, LibraryStats, Role, Supply};
 use crate::progress::{Phase, Reporter};
-use crate::proteome::{ProteinGroup, ProteinNames, Residues};
-use crate::provenance::{resolve_provenance, LibraryProvenance, Output};
-use crate::request::{DecoyGroup, Decoys, LibraryRequest, PeptideEntry};
+use crate::proteome::{ProteinIndex, Span};
+use crate::provenance::{LibraryProvenance, Output};
+use crate::request::{DecoyGroup, LibraryRequest, PeptideEntry};
 
 /// A source that lists its peptides, as opposed to a FASTA to digest.
 pub(crate) enum List<'a> {
@@ -28,13 +24,11 @@ pub(crate) enum List<'a> {
 }
 
 struct Row<'a> {
-    /// Owned only for a generated decoy.
     peptide: Cow<'a, Peptide>,
     charge: i64,
-    proteins: &'a dyn ProteinNames,
+    proteins: Span,
     decoy: bool,
     group: usize,
-    generated: bool,
 }
 
 /// What has no mass has no prediction.
@@ -55,7 +49,7 @@ fn entries<'a>(
     })
 }
 
-fn group_rows<'a>(groups: &'a [DecoyGroup<'a>]) -> Result<Vec<Row<'a>>> {
+fn group_rows<'a>(groups: &'a [DecoyGroup<'a>], names: &mut ProteinIndex) -> Result<Vec<Row<'a>>> {
     if groups.is_empty() {
         bail!("no peptides to predict");
     }
@@ -70,13 +64,11 @@ fn group_rows<'a>(groups: &'a [DecoyGroup<'a>]) -> Result<Vec<Row<'a>>> {
         rows.push(Row {
             peptide: Cow::Borrowed(peptide),
             charge,
-            proteins,
+            proteins: names.list(proteins)?,
             decoy,
             group,
-            generated: false,
         });
     }
-    reject_duplicates(&rows)?;
     Ok(rows)
 }
 
@@ -93,33 +85,7 @@ pub(crate) fn digest_groups(groups: &[DecoyGroup<'_>]) -> Result<String> {
     Ok(digest_bytes(&listing))
 }
 
-struct TableRow {
-    peptide: Peptide,
-    charge: i64,
-    proteins: Vec<String>,
-    decoy: bool,
-    group: usize,
-}
-
-/// The rows a table lists, once its duplicates and groups have been checked.
-fn table_rows(table: &[TableRow]) -> Result<Vec<Row<'_>>> {
-    let rows: Vec<Row<'_>> = table
-        .iter()
-        .map(|row| Row {
-            peptide: Cow::Borrowed(&row.peptide),
-            charge: row.charge,
-            proteins: &row.proteins,
-            decoy: row.decoy,
-            group: row.group,
-            generated: false,
-        })
-        .collect();
-    reject_duplicates(&rows)?;
-    validate_groups(&rows)?;
-    Ok(rows)
-}
-
-fn read_table(path: &Path) -> Result<Vec<TableRow>> {
+fn read_table(path: &Path, names: &mut ProteinIndex) -> Result<Vec<Row<'static>>> {
     let file = File::open(path).with_context(|| format!("opening peptides {}", path.display()))?;
     let mut lines = BufReader::new(file).lines();
     let header = lines.next().transpose()?.context("peptide TSV is empty")?;
@@ -153,12 +119,8 @@ fn read_table(path: &Path) -> Result<Vec<TableRow>> {
         let peptide = Peptide::parse(sequence).with_context(|| {
             format!("peptide TSV line {line_no}: invalid proforma {notation:?}")
         })?;
-        let proteins: Vec<String> = fields[proteins_col]
-            .split(';')
-            .map(str::trim)
-            .map(str::to_owned)
-            .collect();
-        if proteins.iter().any(String::is_empty) {
+        let proteins: Vec<&str> = fields[proteins_col].split(';').map(str::trim).collect();
+        if proteins.contains(&"") {
             bail!("peptide TSV line {line_no}: protein_ids must contain nonempty IDs separated by semicolons");
         }
         let decoy = match decoy_col.map(|i| fields[i].trim()).unwrap_or("") {
@@ -187,10 +149,10 @@ fn read_table(path: &Path) -> Result<Vec<TableRow>> {
             ungrouped.push(rows.len());
         }
         check_mass(&peptide).with_context(|| format!("peptide TSV line {line_no}"))?;
-        rows.push(TableRow {
-            peptide,
+        rows.push(Row {
+            peptide: Cow::Owned(peptide),
             charge,
-            proteins,
+            proteins: names.list(&proteins)?,
             decoy,
             group: group.unwrap_or(0),
         });
@@ -203,10 +165,12 @@ fn read_table(path: &Path) -> Result<Vec<TableRow>> {
             .checked_add(offset + 1)
             .context("no numeric decoy_group IDs remain for ungrouped targets")?;
     }
+    validate_groups(&rows)?;
     Ok(rows)
 }
 
-fn reject_duplicates(rows: &[Row<'_>]) -> Result<()> {
+/// Every listed peptidoform and charge, none of them twice.
+fn listed_precursors(rows: &[Row<'_>]) -> Result<HashSet<(String, i64)>> {
     let mut identities = HashSet::with_capacity(rows.len());
     for row in rows {
         let identity = (row.peptide.modified_sequence(), row.charge);
@@ -218,7 +182,7 @@ fn reject_duplicates(rows: &[Row<'_>]) -> Result<()> {
             );
         }
     }
-    Ok(())
+    Ok(identities)
 }
 
 /// A declared group without its target is a mistyped ID, so a TSV cannot hold a lone decoy.
@@ -243,388 +207,233 @@ fn validate_groups(rows: &[Row<'_>]) -> Result<()> {
     Ok(())
 }
 
-fn reverse_interior(peptide: &Peptide, flank: usize) -> Peptide {
-    let length = peptide.sequence.len();
-    let mut order: Vec<usize> = (0..length).collect();
-    order[flank..length - flank].reverse();
-    reorder_peptide(peptide, &order)
-}
-
-/// Add a decoy for every target without one, and count the targets that have to stay unpaired.
-fn add_decoys(rows: &mut Vec<Row<'_>>, decoys: Decoys) -> usize {
-    type Candidate<'c> = &'c dyn Fn(&Row<'_>, usize) -> Option<Peptide>;
-    let candidate: Candidate<'_> = match decoys {
-        Decoys::None => return 0,
-        Decoys::PseudoReverse => &|row, attempt| {
-            let attempts = row.peptide.sequence.len().saturating_sub(2) / 2;
-            (attempt < attempts).then(|| reverse_interior(&row.peptide, attempt + 1))
-        },
-        Decoys::Shuffle { seed } => &move |row, attempt| {
-            let sequence = &row.peptide.sequence;
-            let seed = seed_for(seed, sequence, row.charge, attempt as u64);
-            (attempt < SHUFFLE_ATTEMPTS)
-                .then(|| reorder_peptide(&row.peptide, &shuffle_order(sequence.len(), seed)))
-        },
-    };
-    // A decoy must not have the identity of any target, even when that target
-    // was requested at another charge. Decoys remain charge-specific: the
-    // same generated peptidoform can serve a target's /2 and /3 entries.
-    let target_peptidoforms: HashSet<String> = rows
+/// The sequences that are not free to become a decoy, each with the one target sequence that may
+/// have it nonetheless: the target of a supplied decoy, at another charge or in another form.
+/// Nobody may have the sequence of a target. Sorted.
+fn reserved_sequences<'r>(rows: &'r [Row<'_>]) -> Vec<(&'r str, Option<&'r str>)> {
+    let targets: HashMap<usize, &str> = rows
         .iter()
         .filter(|row| !row.decoy)
-        .map(|row| row.peptide.modified_sequence())
+        .map(|row| (row.group, row.peptide.sequence.as_str()))
         .collect();
-    let mut occupied: HashSet<(String, i64)> = rows
+    let mut reserved: Vec<_> = rows
         .iter()
-        .map(|row| (row.peptide.modified_sequence(), row.charge))
-        .collect();
-    let supplied_groups: HashSet<usize> = rows
-        .iter()
-        .filter(|row| row.decoy)
-        .map(|row| row.group)
-        .collect();
-    let mut generated = Vec::new();
-    let mut skipped = 0;
-    for row in rows
-        .iter()
-        .filter(|row| !row.decoy && !supplied_groups.contains(&row.group))
-    {
-        let mut found = false;
-        for candidate in (0..).map_while(|attempt| candidate(row, attempt)) {
-            let identity = candidate.modified_sequence();
-            if !target_peptidoforms.contains(&identity) && occupied.insert((identity, row.charge)) {
-                generated.push(Row {
-                    peptide: Cow::Owned(candidate),
-                    charge: row.charge,
-                    proteins: row.proteins,
-                    decoy: true,
-                    group: row.group,
-                    generated: true,
-                });
-                found = true;
-                break;
+        .filter_map(|row| {
+            let sequence = row.peptide.sequence.as_str();
+            match (row.decoy, targets.get(&row.group)) {
+                (false, _) => Some((sequence, None)),
+                (true, Some(&target)) => Some((sequence, Some(target))),
+                // Supplied alone, so whose decoy it is is not known.
+                (true, None) => None,
             }
-        }
-        if !found {
-            skipped += 1;
-        }
-    }
-    rows.extend(generated);
-    skipped
+        })
+        .collect();
+    reserved.sort_unstable();
+    reserved.dedup();
+    reserved
 }
 
-/// Predict exactly the listed peptides, plus the decoys asked for. `make_sink` runs once
-/// everything that can refuse the input has.
+/// Predict exactly the listed peptides, plus the decoys asked for.
 pub(crate) fn run_list(
     request: &LibraryRequest<'_>,
     list: List<'_>,
     output: Option<Output>,
     make_sink: impl FnOnce(&LibraryProvenance) -> Result<Box<dyn LibrarySink>>,
 ) -> Result<(LibraryStats, LibraryProvenance)> {
-    let settings = &request.prediction;
     let reporter = Reporter::new(request.progress);
     reporter.at(Phase::Digesting, 0, 0);
     let started = Instant::now();
-    let table;
+    let mut names = ProteinIndex::default();
     let mut rows = match list {
-        List::Table(path) => {
-            table = read_table(path)?;
-            table_rows(&table)?
-        }
-        List::Groups(groups) => group_rows(groups)?,
+        List::Table(path) => read_table(path, &mut names)?,
+        List::Groups(groups) => group_rows(groups, &mut names)?,
     };
-    let mut proteins: HashSet<String> = HashSet::new();
-    for row in &rows {
-        row.proteins.each(&mut |name| {
-            if !proteins.contains(name) {
-                proteins.insert(name.to_string());
-            }
-        });
-    }
-    let input_count = rows.len();
-    let skipped = add_decoys(&mut rows, request.decoys);
-    warn_skipped(skipped, request.decoys);
-    let read_elapsed = started.elapsed();
-    reporter.at(Phase::Digesting, 1, 1);
-    reporter.at(Phase::Loading, 0, 0);
-    let load_started = Instant::now();
-    let LoadedModel {
-        artifact,
-        digest,
-        context,
-    } = load_model(settings)?;
-    let load_elapsed = load_started.elapsed();
-    for row in &rows {
-        let limits = &artifact.meta.config;
-        limits.check_precursor(&row.peptide, row.charge)?;
-    }
-    let provenance = resolve_provenance(request, output, &artifact, &digest)?;
-    let mut sink = make_sink(&provenance)?;
-    sink.header(&provenance)?;
-    let predict_started = Instant::now();
-    reporter.at(Phase::Predicting, 0, rows.len() as u64);
-    let mut stats = LibraryStats {
-        proteins: proteins.len(),
-        peptides: input_count,
+    let listed = listed_precursors(&rows)?;
+    rows.sort_by(|a, b| a.peptide.sequence.cmp(&b.peptide.sequence));
+    let names = names.finish();
+    let reserved = reserved_sequences(&rows);
+    let taken = |target: &str, decoy: &str| {
+        let first = reserved.partition_point(|(sequence, _)| *sequence < decoy);
+        reserved[first..]
+            .iter()
+            .take_while(|(sequence, _)| *sequence == decoy)
+            .any(|(_, owner)| *owner != Some(target))
+    };
+    let decoys = rows.iter().filter(|row| row.decoy);
+    let paired: HashSet<usize> = decoys.map(|row| row.group).collect();
+    let stats = LibraryStats {
+        proteins: names.len(),
+        peptides: rows.len(),
+        digest: started.elapsed(),
         ..LibraryStats::default()
     };
-    // Grouped by (charge, length): the batch predictor needs one shared length, and grouping by
-    // charge as well keeps the row order these libraries have always been written in.
-    let mut batches: BTreeMap<(i64, usize), Vec<usize>> = BTreeMap::new();
-    for (index, row) in rows.iter().enumerate() {
-        batches
-            .entry((row.charge, row.peptide.sequence.len()))
-            .or_default()
-            .push(index);
+    reporter.at(Phase::Digesting, 1, 1);
+    let model = load_model(&request.prediction, &reporter)?;
+    for row in &rows {
+        let limits = &model.artifact.meta.config;
+        limits.check_precursor(&row.peptide, row.charge)?;
     }
-    let mut done = 0;
-    for indices in batches.into_values() {
-        for chunk in indices.chunks(64) {
-            let precursors: Vec<Precursor<'_>> = chunk
-                .iter()
-                .map(|&index| Precursor {
-                    peptide: &rows[index].peptide,
-                    charge: rows[index].charge,
-                })
-                .collect();
-            let predictions =
-                predict_precursors(&artifact, &precursors, &context, settings.min_intensity)?;
-            assert_eq!(predictions.len(), chunk.len());
-            for (&index, prediction) in chunk.iter().zip(predictions.iter()) {
-                let row = &rows[index];
-                let spectrum = make_spectrum_row(
-                    SpectrumIdentity {
-                        stripped: Residues::target(&row.peptide.sequence),
-                        proteins: ProteinGroup::new(row.proteins, row.generated),
-                        peptide: &row.peptide,
-                        decoy: row.decoy,
-                        decoy_group: Some(row.group),
+    let supply = Supply {
+        stats,
+        mz_range: None,
+        taken: &taken,
+        listed: &listed,
+    };
+    run_supply(
+        request,
+        supply,
+        model,
+        &reporter,
+        output,
+        make_sink,
+        |emit| {
+            for (done, row) in rows.iter().enumerate() {
+                reporter.at(Phase::Predicting, done as u64, rows.len() as u64);
+                let entry = Entry {
+                    peptide: Cow::Borrowed(&*row.peptide),
+                    charges: std::slice::from_ref(&row.charge),
+                    proteins: names.at(row.proteins),
+                    group: Some(row.group),
+                    role: match (row.decoy, paired.contains(&row.group)) {
+                        (true, _) => Role::Decoy,
+                        (false, true) => Role::PairedTarget,
+                        (false, false) => Role::Target,
                     },
-                    prediction,
-                    settings.max_fragments,
-                )?;
-                stats.precursors += 1;
-                stats.decoys += usize::from(row.decoy);
-                stats.fragments += spectrum.peaks.len();
-                sink.spectrum(&spectrum)?;
-                done += 1;
+                };
+                if !emit(entry)? {
+                    break;
+                }
             }
-            reporter.at(Phase::Predicting, done, rows.len() as u64);
-        }
-    }
-    sink.finish()?;
-    stats.digest = read_elapsed;
-    stats.load = load_elapsed;
-    stats.predict = predict_started.elapsed();
-    Ok((stats, provenance))
+            Ok(())
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::tests::{fasta_request, file, pairs};
     use crate::library::{write_library, LibraryFile};
-    use crate::request::{GroupMembers, PredictionSettings, Source};
+    use crate::request::{Decoys, GroupMembers, Source};
     use crate::scratch::Scratch;
-    use msspeculator_core::{BuiltinModel, ModelSource, MsContext};
+    use msspeculator_core::MsContext;
 
     fn request(source: Source<'_>, decoys: Decoys) -> LibraryRequest<'_> {
         LibraryRequest {
             source,
             decoys,
-            prediction: PredictionSettings {
-                model: ModelSource::Builtin(BuiltinModel::SmallV0),
-                activation: None,
-                ms_context: None,
-                chrom_context: None,
-                min_intensity: 0.01,
-                max_fragments: Some(4),
-            },
-            progress: None,
+            ..fasta_request(Path::new("unused"))
         }
     }
 
-    fn file(out: &Path) -> LibraryFile<'_> {
-        LibraryFile {
-            out,
-            config_out: None,
-            before_writing: None,
-        }
+    fn table(rows: &str) -> Scratch {
+        let header = "proforma\tprotein_ids\tdecoy\tdecoy_group";
+        Scratch::holding("list.tsv", &format!("{header}\n{rows}"))
     }
 
-    #[test]
-    fn reads_exact_modifications_charges_and_supplied_groups() {
-        let input = Scratch::holding(
-            "peptides.tsv",
-            "proforma\tprotein_ids\tdecoy\tdecoy_group\n\
-             PEC[UNIMOD:4]TIDEK/2\tP1;P2\tfalse\t7\n\
-             PECTIDEK/3\tP1\tfalse\t8\n\
-             PEK[UNIMOD:259]TIDEK/2\tPRTC\tfalse\t9\n\
-             PECTDIEK/3\tP1\ttrue\t8\n",
-        );
-        let table = read_table(input.path()).unwrap();
-        let rows = table_rows(&table).unwrap();
-        assert_eq!(rows.len(), 4);
-        assert_eq!(rows[0].peptide.modified_sequence(), "PEC[UNIMOD:4]TIDEK");
-        assert_eq!(rows[1].charge, 3);
-        assert_eq!(rows[2].peptide.modified_sequence(), "PEK[UNIMOD:259]TIDEK");
-        assert!(rows[3].decoy);
-        assert_eq!(rows[3].group, 8);
-    }
-
-    #[test]
-    fn generated_decoys_keep_modification_identity_and_seeded_shuffle_is_stable() {
-        let input = Scratch::holding(
-            "cysteines.tsv",
-            "proforma\tprotein_ids\nPEC[UNIMOD:4]TIDEK/2\tP1\nPECTIDEK/2\tP1\n",
-        );
-        let table = read_table(input.path()).unwrap();
-        let mut rows = table_rows(&table).unwrap();
-        assert_eq!((rows[0].group, rows[1].group), (1, 2));
-        assert_eq!(add_decoys(&mut rows, Decoys::PseudoReverse), 0);
-        assert_eq!(rows.len(), 4);
-        assert_ne!(
-            rows[2].peptide.modified_sequence(),
-            rows[3].peptide.modified_sequence()
-        );
-        assert!(rows[2].decoy && rows[3].decoy);
-        assert_eq!(rows[2].group, rows[0].group);
-        let shuffled = || {
-            let mut rows = table_rows(&table).unwrap();
-            assert_eq!(add_decoys(&mut rows, Decoys::Shuffle { seed: 42 }), 0);
-            let names = rows.iter().map(|row| row.peptide.modified_sequence());
-            names.collect::<Vec<_>>()
+    /// Every target of the request, each with the decoy of its group.
+    fn decoys_of(request: &LibraryRequest<'_>) -> Vec<(String, i64, Option<String>)> {
+        let rows = pairs(request);
+        let (decoys, targets): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| row.2);
+        let decoy_of = |group, charge| {
+            let mut own = decoys.iter().filter(|decoy| decoy.3 == group);
+            let decoy = own.next().map(|decoy| decoy.0.clone());
+            assert!(own.all(|_| false), "two decoys in group {group:?}");
+            assert!(decoys.iter().all(|d| d.3 != group || d.1 == charge));
+            decoy
         };
-        assert_eq!(shuffled(), shuffled());
+        let targets = targets.into_iter();
+        targets
+            .map(|(target, charge, _, group)| (target, charge, decoy_of(group, charge)))
+            .collect()
     }
 
+    /// `PEPTIDEMR` and `PMEDITPER` are each other's reversal; `GAAMK` and `GAMAK` compete for one
+    /// free shuffle.
     #[test]
-    fn supplied_groups_must_be_numeric_and_automatic_groups_avoid_them() {
-        let invalid = Scratch::holding(
-            "invalid-groups.tsv",
-            "proforma\tprotein_ids\tdecoy_group\nPEPTIDEK/2\tP1\tpair-1\n",
+    fn a_list_gets_the_decoys_a_fasta_with_its_targets_gets() {
+        let fasta = Scratch::holding(
+            "same-targets.fasta",
+            ">P1\nGAAMKSEMDLVK\n>P2\nGAMAKSLDMEVK\n>P3\nPEPTIDEMR\n>P4\nPMEDITPER\n",
         );
-        assert!(read_table(invalid.path())
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("integer"));
+        let variable = ["M[UNIMOD:35]".to_string()];
+        for decoys in [Decoys::PseudoReverse, Decoys::Shuffle { seed: 7 }] {
+            let mut digested = fasta_request(fasta.path());
+            digested.decoys = decoys;
+            let (digestion, modifications, precursors) = digested.fasta_mut();
+            (digestion.min_length, digestion.max_length) = (5, 20);
+            (modifications.variable, modifications.max_variable) = (&variable, 1);
+            precursors.max_charge = 3;
+            let expected = decoys_of(&digested);
+            assert!(expected.iter().any(|(_, _, decoy)| decoy.is_none()));
+            assert!(expected.iter().any(|(_, _, decoy)| decoy.is_some()));
 
-        let input = Scratch::holding(
-            "mixed-groups.tsv",
-            "proforma\tprotein_ids\tdecoy_group\nPEPTIDEK/2\tP1\t42\nPECTIDEK/2\tP2\t\n",
-        );
-        let table = read_table(input.path()).unwrap();
-        let rows = table_rows(&table).unwrap();
-        assert_eq!((rows[0].group, rows[1].group), (42, 43));
-    }
-
-    #[test]
-    fn pseudo_reverse_narrows_its_interior_and_carries_modifications() {
-        let peptide = Peptide::parse("PEPTIDEK").unwrap();
-        assert_eq!(
-            reverse_interior(&peptide, 1).modified_sequence(),
-            "PEDITPEK"
-        );
-        assert_eq!(
-            reverse_interior(&peptide, 2).modified_sequence(),
-            "PEDITPEK"
-        );
-        assert_eq!(
-            reverse_interior(&peptide, 3).modified_sequence(),
-            "PEPITDEK"
-        );
-
-        let modified = Peptide::parse("PEC[UNIMOD:4]TIDEK").unwrap();
-        assert_eq!(
-            reverse_interior(&modified, 1).modified_sequence(),
-            "PEDITC[UNIMOD:4]EK"
-        );
-        assert_eq!(
-            reverse_interior(&modified, 3).modified_sequence(),
-            "PEC[UNIMOD:4]ITDEK"
-        );
-
-        // A decoy keeps its target's global isotope labels, and so its mass.
-        let labelled = Peptide::parse("<15N>PEC[UNIMOD:4]TIDEK").unwrap();
-        for decoy in [
-            reverse_interior(&labelled, 1),
-            reorder_peptide(&labelled, &shuffle_order(labelled.sequence.len(), 7)),
-        ] {
-            assert_eq!(decoy.labels, labelled.labels);
-            let shift = decoy.mono_mass().unwrap() - labelled.mono_mass().unwrap();
-            assert!(shift.abs() < 1e-9, "{shift}");
+            // Backwards, so nothing depends on the order of the rows.
+            let targets = expected.iter().rev();
+            let rows: String = targets
+                .map(|(target, charge, _)| format!("{target}/{charge}\tP\t\t\n"))
+                .collect();
+            let input = table(&rows);
+            let listed = decoys_of(&request(Source::Table(input.path()), decoys));
+            assert_eq!(listed, expected);
         }
-        assert_eq!(
-            crate::library::pseudo_reverse_peptide(&labelled).modified_sequence(),
-            "<15N>PEDITC[UNIMOD:4]EK"
-        );
     }
 
     #[test]
-    fn a_target_at_another_charge_triggers_a_shorter_reversal() {
-        let input = Scratch::holding(
-            "colliding-targets.tsv",
-            "proforma\tprotein_ids\nPEPTIDEK/2\tP1\nPEDITPEK/3\tP2\n",
+    fn a_supplied_decoy_leaves_its_sequence_to_the_other_precursors_of_its_target() {
+        let input = table(
+            "PEPTIDEK/2\tP1\tfalse\t1\n\
+             PEDITPEK/2\tP1\ttrue\t1\n\
+             PEPTIDEK/3\tP1\tfalse\t2\n\
+             PEPT[UNIMOD:21]IDEK/2\tP1\tfalse\t3\n\
+             LMNSTVWK/2\tP2\tfalse\t4\n\
+             LSAMPGEK/2\tP2\ttrue\t4\n\
+             LEGPMASK/2\tP3\tfalse\t5\n",
         );
-        let table = read_table(input.path()).unwrap();
-        let mut rows = table_rows(&table).unwrap();
-        assert_eq!(add_decoys(&mut rows, Decoys::PseudoReverse), 0);
-        assert_eq!(rows.len(), 4);
-        let decoy = rows
-            .iter()
-            .find(|row| row.decoy && row.charge == 2)
-            .unwrap();
-        assert_eq!(decoy.peptide.modified_sequence(), "PEPITDEK");
-        assert_eq!(decoy.group, rows[0].group);
+        let reversed = decoys_of(&request(Source::Table(input.path()), Decoys::PseudoReverse));
+        let expected = [
+            // Its reversal is the supplied decoy of another target.
+            ("LEGPMASK", 2, None),
+            ("LMNSTVWK", 2, Some("LSAMPGEK")),
+            ("PEPTIDEK", 2, Some("PEDITPEK")),
+            ("PEPTIDEK", 3, Some("PEDITPEK")),
+            ("PEPT[UNIMOD:21]IDEK", 2, Some("PEDIT[UNIMOD:21]PEK")),
+        ]
+        .map(|(target, charge, decoy)| (target.to_string(), charge, decoy.map(String::from)));
+        assert_eq!(reversed, expected);
+    }
+
+    /// A program that completes a library supplies the decoys it has without their targets.
+    #[test]
+    fn a_generated_decoy_never_repeats_a_listed_precursor() {
+        let [target, decoy] = ["PEPTIDEK", "PEDITPEK"].map(|text| Peptide::parse(text).unwrap());
+        let entry = |peptide| PeptideEntry {
+            peptide,
+            proteins: &["P1"],
+        };
+        let group = |charge, members| DecoyGroup { charge, members };
+        let groups = [
+            group(2, GroupMembers::Decoy(entry(&decoy))),
+            group(2, GroupMembers::Target(entry(&target))),
+            group(3, GroupMembers::Target(entry(&target))),
+        ];
+        let rows = pairs(&request(Source::Peptides(&groups), Decoys::PseudoReverse));
+        let expected = [
+            ("PEDITPEK", 2, true, Some(1)),
+            ("PEDITPEK", 3, true, Some(3)),
+            ("PEPTIDEK", 2, false, Some(2)),
+            ("PEPTIDEK", 3, false, Some(3)),
+        ]
+        .map(|(proforma, charge, decoy, group)| (proforma.to_string(), charge, decoy, group));
+        assert_eq!(rows, expected);
     }
 
     #[test]
-    fn a_target_can_remain_unpaired_when_every_reversal_collides() {
-        let input = Scratch::holding("palindrome.tsv", "proforma\tprotein_ids\nPEEEEEEK/2\tP1\n");
-        let table = read_table(input.path()).unwrap();
-        let mut rows = table_rows(&table).unwrap();
-        assert_eq!(add_decoys(&mut rows, Decoys::PseudoReverse), 1);
-        assert_eq!(rows.len(), 1);
-        assert!(!rows[0].decoy);
-    }
-
-    #[test]
-    fn charge_states_of_one_target_each_get_a_decoy() {
-        let input = Scratch::holding(
-            "two-charges.tsv",
-            "proforma\tprotein_ids\nPEPTIDEK/2\tP1\nPEPTIDEK/3\tP1\n",
-        );
-        let table = read_table(input.path()).unwrap();
-        let mut rows = table_rows(&table).unwrap();
-        assert_eq!(add_decoys(&mut rows, Decoys::PseudoReverse), 0);
-        assert_eq!(rows.len(), 4);
-        assert_eq!(
-            rows[2].peptide.modified_sequence(),
-            rows[3].peptide.modified_sequence()
-        );
-        assert_ne!(rows[2].charge, rows[3].charge);
-    }
-
-    #[test]
-    fn shuffle_retries_when_its_first_candidate_is_a_target_at_another_charge() {
-        let peptide = Peptide::parse("PEPTIDEK").unwrap();
-        let seed = seed_for(7, &peptide.sequence, 2, 0);
-        let first = reorder_peptide(&peptide, &shuffle_order(peptide.sequence.len(), seed));
-        let input = Scratch::holding(
-            "shuffle-collision.tsv",
-            &format!(
-                "proforma\tprotein_ids\nPEPTIDEK/2\tP1\n{}/3\tP2\n",
-                first.modified_sequence()
-            ),
-        );
-        let table = read_table(input.path()).unwrap();
-        let mut rows = table_rows(&table).unwrap();
-        assert_eq!(add_decoys(&mut rows, Decoys::Shuffle { seed: 7 }), 0);
-        let decoy = rows
-            .iter()
-            .find(|row| row.decoy && row.charge == 2)
-            .unwrap();
-        assert_ne!(decoy.peptide.modified_sequence(), first.modified_sequence());
+    fn targets_without_a_group_get_one_past_the_declared_ones() {
+        let input = table("PEPTIDEK/2\tP1\t\t42\nPECTIDEK/2\tP2\t\t\n");
+        let rows = pairs(&request(Source::Table(input.path()), Decoys::None));
+        let groups: Vec<_> = rows.iter().map(|row| (row.0.as_str(), row.3)).collect();
+        assert_eq!(groups, [("PECTIDEK", Some(43)), ("PEPTIDEK", Some(42))]);
     }
 
     #[test]
@@ -706,19 +515,10 @@ mod tests {
             group(3, GroupMembers::Target(entry(0, &both))),
             group(2, GroupMembers::Target(entry(3, &["P3"]))),
         ];
-        let written = [Source::Table(input.path()), Source::Peptides(&groups)].map(|source| {
-            let out = Scratch::new("same-peptides.mzspeclib.txt");
-            let request = request(source, Decoys::Shuffle { seed: 42 });
-            let stats = write_library(&request, &file(out.path())).unwrap();
-            assert_eq!((stats.proteins, stats.peptides), (3, 5));
-            assert_eq!((stats.precursors, stats.decoys), (8, 4));
-            std::fs::read_to_string(out.path()).unwrap()
-        });
-        let [table, memory] = &written;
-        let (_, table) = table.split_once("<AttributeSet").unwrap();
-        let (header, memory) = memory.split_once("<AttributeSet").unwrap();
+        let [table, memory] = [Source::Table(input.path()), Source::Peptides(&groups)]
+            .map(|source| pairs(&request(source, Decoys::Shuffle { seed: 42 })));
+        assert_eq!(memory.len(), 8);
         assert_eq!(memory, table);
-        assert!(header.contains("value=in_memory_peptides\n"));
     }
 
     #[test]
@@ -767,14 +567,14 @@ mod tests {
 
         let too_charged = [group(12, target(&nameless))];
         // A TSV refuses the lone decoy, as a mistyped group.
-        let header = "proforma\tprotein_ids\tdecoy\tdecoy_group";
-        let lone = format!("{header}\nPECTDIEK/2\tP1\ttrue\t1\n");
-        let massless = format!("{header}\nAAXGEFK/2\tP1\tfalse\t1\n");
-        let [lone, massless] = [lone, massless].map(|text| Scratch::holding("refused.tsv", &text));
+        let lone = table("PECTDIEK/2\tP1\ttrue\t1\n");
+        let massless = table("AAXGEFK/2\tP1\tfalse\t1\n");
+        let misnumbered = table("PEPTIDEK/2\tP1\tfalse\tpair-1\n");
         for (source, reason) in [
             (Source::Peptides(&too_charged), "charge 12 is out of range"),
             (Source::Table(lone.path()), "needs one target"),
             (Source::Table(massless.path()), "unsupported residue"),
+            (Source::Table(misnumbered.path()), "integer"),
         ] {
             let out = Scratch::holding("refused.mzspeclib.txt", "the previous library");
             let request = request(source, Decoys::PseudoReverse);
@@ -783,21 +583,6 @@ mod tests {
             let kept = std::fs::read_to_string(out.path()).unwrap();
             assert_eq!(kept, "the previous library");
         }
-    }
-
-    #[test]
-    fn predicts_peptides_of_different_lengths_at_one_charge() {
-        let input = Scratch::holding(
-            "mixed-lengths.tsv",
-            "proforma\tprotein_ids\nPEPTIDK/2\tP1\nPEPTIDEK/2\tP2\n",
-        );
-        let out = Scratch::new("mixed-lengths.mzspeclib.txt");
-        let request = request(Source::Table(input.path()), Decoys::None);
-        let stats = write_library(&request, &file(out.path())).unwrap();
-        assert_eq!(stats.precursors, 2);
-        let text = std::fs::read_to_string(out.path()).unwrap();
-        assert!(text.contains("PEPTIDK/2"));
-        assert!(text.contains("PEPTIDEK/2"));
     }
 
     #[test]

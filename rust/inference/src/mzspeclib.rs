@@ -376,7 +376,7 @@ impl<W: Write + Send> LibrarySink for MzSpecLibSink<W> {
 mod tests {
     use super::*;
     use crate::library::{Peak, SpectrumRow};
-    use crate::proteome::{ProteinGroup, Residues};
+    use crate::proteome::ProteinGroup;
 
     fn row_with_irt(irt: Option<f32>) -> SpectrumRow<'static> {
         SpectrumRow { irt, ..row() }
@@ -390,7 +390,7 @@ mod tests {
 
     fn row() -> SpectrumRow<'static> {
         SpectrumRow {
-            stripped: Residues::target("PEPTIDEK"),
+            stripped: "PEPTIDEK",
             proteins: ProteinGroup::new(&PROTEINS, false),
             peptide: &PEPTIDE,
             proforma: "PEPTIDEK",

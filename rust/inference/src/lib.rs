@@ -27,10 +27,13 @@ pub use msspeculator_core::{
     Artifact, BuiltinModel, ModelSource, MsContext, Prediction, PreparedContext,
 };
 pub use progress::{Exactness, Phase, Progress, ProgressFn};
-pub use proteome::{FastaId, ProteinGroup, ProteinNames, Residues};
+pub use proteome::{FastaId, ProteinGroup, ProteinNames};
 pub use provenance::{sidecar_path, LibraryProvenance, Settings};
 pub use request::{
     DecoyGroup, Decoys, Digestion, GroupMembers, LibraryRequest, Modifications, PeptideEntry,
     PrecursorRules, PredictionSettings, Source,
 };
-pub use settings::{DecoyMethod, LibraryFlags, LibrarySettings, ResolvedSettings};
+pub use settings::{
+    DecoyMethod, DigestOptions, LibrarySettings, PredictionOptions, ResolvedDigest,
+    ResolvedPrediction,
+};

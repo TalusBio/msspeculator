@@ -23,8 +23,7 @@ The Rust CLI includes a small built-in model, so no checkpoint is needed for a f
 
 ```bash
 cargo run --manifest-path rust/Cargo.toml --release -p msspeculator-cli -- \
-  library --model builtin:small-v0 \
-  --fasta proteome.fasta --out library.tsv
+  library fasta proteome.fasta --model builtin:small-v0 --out library.tsv
 ```
 
 Add `--decoys` for pseudo-reversed target-decoy entries. The CLI skips a decoy when its stripped
@@ -40,7 +39,7 @@ output; DIA-NN TSV has no spelling for a global label:
 
 ```bash
 cargo run --manifest-path rust/Cargo.toml --release -p msspeculator-cli -- \
-  library --fasta yeast.fasta --out yeast-15n.mzspeclib.txt \
+  library fasta yeast.fasta --out yeast-15n.mzspeclib.txt \
   --fixed-mod 'C[UNIMOD:4]' --fixed-mod '<15N>'
 ```
 
@@ -68,17 +67,17 @@ with the solvent in practice.
 
 ```bash
 cargo run --manifest-path rust/Cargo.toml --release -p msspeculator-cli -- \
-  library --model builtin:small-v0 \
-  --peptides peptides.tsv --out library.mzspeclib.txt \
+  library peptides peptides.tsv \
+  --model builtin:small-v0 --out library.mzspeclib.txt \
   --decoys --decoy-method pseudo-reverse
 ```
 
 Peptide TSV output must be mzSpecLib so decoy groups survive. `--decoys` generates decoys for
 targets without supplied decoys; omit it to keep only the supplied rows. Use
-`--decoy-method shuffle` for seeded shuffling. Pseudo-reverse tries successively shorter interior
-spans if a candidate matches a target; shuffle retries with the chosen seed. If no candidate is
-distinct, the builder warns and keeps the target unpaired. The builder assigns generated decoy flags
-and groups.
+`--decoy-method shuffle` for seeded shuffling. The decoys are those of a FASTA build with the same
+targets: one residue order per sequence, for all its modified forms and charges, and none that is the
+sequence of a target or of another target's decoy. A reversal that is not free leaves the target
+without a decoy; a shuffle is tried again. The builder prints how many targets got none.
 
 Add `--ms-context INSTRUMENT::DETECTOR::FRAGMENTATION::ENERGY`, or `--nce` for the energy alone, to
 predict fragments for an acquisition setting, as in a FASTA build. Without either, the setting counts
@@ -89,13 +88,12 @@ Use an exported checkpoint instead:
 ```bash
 uv run msspeculator export-rust --model model.ckpt -o model.safetensors
 cargo run --manifest-path rust/Cargo.toml --release -p msspeculator-cli -- \
-  library --model model.safetensors \
-  --fasta proteome.fasta --out library.tsv
+  library fasta proteome.fasta --model model.safetensors --out library.tsv
 ```
 
 FASTA builds write DIA-NN TSV by default. Use a `.mzspeclib.txt` suffix for mzSpecLib text and add
 `.gz` to compress either format. The CLI also supports single-peptide JSON prediction. Run
-`cargo run --manifest-path rust/Cargo.toml -p msspeculator-cli -- --help` for all options.
+`cargo run --manifest-path rust/Cargo.toml -p msspeculator-cli -- library fasta --help` for all options.
 
 ## Checking a model
 
@@ -123,7 +121,7 @@ Training writes a `.ckpt`, which the Rust CLI cannot read. Export it to portable
 uv sync --locked --no-dev --extra torch-cpu
 uv run msspeculator export-rust --model model.ckpt -o model.safetensors
 cargo run --manifest-path rust/Cargo.toml --release -p msspeculator-cli -- \
-  library --model model.safetensors --fasta proteome.fasta --out library.tsv
+  library fasta proteome.fasta --model model.safetensors --out library.tsv
 ```
 
 There is no Python prediction command. Inference is Rust so it can run where a Python runtime

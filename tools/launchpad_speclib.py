@@ -158,10 +158,10 @@ def main() -> None:
     command = [
         str(binary),
         "library",
+        "fasta",
+        str(fasta),
         "--model",
         str(model),
-        "--fasta",
-        str(fasta),
         "--out",
         str(local),
         "--no-fixed-mods",
