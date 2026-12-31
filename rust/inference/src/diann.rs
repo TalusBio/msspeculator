@@ -4,9 +4,8 @@
 //! protein group as structured values; the joining, the `(UniMod:N)` annotation syntax, and the
 //! `Decoy=1` column are DIA-NN's conventions and live with DIA-NN's writer.
 
-use std::io::Write;
+use std::io::{self, Write};
 
-use anyhow::Result;
 use msspeculator_core::peptide::{ModSpec, Peptide, Site};
 
 use crate::library::{LibrarySink, SpectrumRow};
@@ -18,12 +17,13 @@ pub(crate) struct DiannSink<W: Write> {
 }
 
 impl<W: Write + Send> LibrarySink for DiannSink<W> {
-    fn header(&mut self, _provenance: &LibraryProvenance) -> Result<()> {
-        writeln!(self.writer, "ModifiedPeptide\tStrippedPeptide\tPrecursorMz\tPrecursorCharge\tTr_recalibrated\tIonMobility\tProteinID\tDecoy\tFragmentMz\tFragmentType\tFragmentNumber\tFragmentCharge\tFragmentLossType\tRelativeIntensity")?;
-        Ok(())
+    type Error = io::Error;
+
+    fn header(&mut self, _provenance: &LibraryProvenance) -> io::Result<()> {
+        writeln!(self.writer, "ModifiedPeptide\tStrippedPeptide\tPrecursorMz\tPrecursorCharge\tTr_recalibrated\tIonMobility\tProteinID\tDecoy\tFragmentMz\tFragmentType\tFragmentNumber\tFragmentCharge\tFragmentLossType\tRelativeIntensity")
     }
 
-    fn spectrum(&mut self, row: &SpectrumRow<'_>) -> Result<()> {
+    fn spectrum(&mut self, row: &SpectrumRow<'_>) -> io::Result<()> {
         // Both spellings this format needs, built once per precursor rather than per transition.
         let proteins = SemicolonJoined(row.proteins);
         let modified = ModifiedPeptide(row.peptide);
@@ -49,9 +49,8 @@ impl<W: Write + Send> LibrarySink for DiannSink<W> {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<()> {
-        self.writer.flush()?;
-        Ok(())
+    fn finish(&mut self) -> io::Result<()> {
+        self.writer.flush()
     }
 }
 

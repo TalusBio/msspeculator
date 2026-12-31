@@ -7,10 +7,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use msspeculator_core::builtin::HashFileError;
 use msspeculator_core::Artifact;
 use serde_json::Value;
 
+use crate::error::LibraryError;
 use crate::library::{LibraryStats, PrecursorMzRange};
 use crate::peptide_library::digest_groups;
 use crate::request::{Decoys, LibraryRequest, Source};
@@ -354,9 +355,12 @@ impl Settings {
     ///
     /// Nothing here loads a model — a [`ModelSource`](msspeculator_core::ModelSource) reports its
     /// own digest — but the source is hashed, which is a full read of a file.
-    pub(crate) fn resolve(request: &LibraryRequest<'_>, model_digest: &str) -> Result<Self> {
+    pub(crate) fn resolve(
+        request: &LibraryRequest<'_>,
+        model_digest: &str,
+    ) -> Result<Self, HashFileError> {
         let prediction = &request.prediction;
-        let file = |path: &Path| -> Result<(String, String)> {
+        let file = |path: &Path| -> Result<(String, String), HashFileError> {
             let digest = msspeculator_core::digest_file(path)?;
             Ok((path.display().to_string(), digest))
         };
@@ -408,7 +412,7 @@ impl Settings {
                 (sequence, None, None, list_collisions)
             }
             Source::Peptides(groups) => {
-                let blake2b_256 = digest_groups(groups)?;
+                let blake2b_256 = digest_groups(groups);
                 let sequence = SequenceInput::InMemoryPeptides { blake2b_256 };
                 (sequence, None, None, list_collisions)
             }
@@ -462,7 +466,7 @@ pub(crate) fn resolve_provenance(
     output: Option<Output>,
     artifact: &Artifact,
     model_digest: &str,
-) -> Result<LibraryProvenance> {
+) -> Result<LibraryProvenance, LibraryError> {
     let settings = Settings::resolve(request, model_digest)?;
     let anchors = msspeculator_core::landmarks::check_retention_scale(artifact)?;
     Ok(LibraryProvenance {
@@ -558,7 +562,7 @@ pub(crate) fn write_sidecar(
     path: &Path,
     provenance: &LibraryProvenance,
     stats: &LibraryStats,
-) -> Result<()> {
+) -> std::io::Result<()> {
     // The counts are only known once the last spectrum is written, so they are filled in here
     // rather than left as a second document a reader has to join against the first.
     let mut provenance = provenance.clone();
@@ -566,11 +570,7 @@ pub(crate) fn write_sidecar(
         output.counts = Some(stats.into());
         output.timing = Some(stats.into());
     }
-    std::fs::write(
-        path,
-        serde_json::to_string_pretty(&provenance.to_json())? + "\n",
-    )
-    .with_context(|| format!("writing {}", path.display()))
+    std::fs::write(path, format!("{:#}\n", provenance.to_json()))
 }
 
 #[cfg(test)]

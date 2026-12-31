@@ -2,22 +2,29 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::panic::resume_unwind;
 use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
-use msspeculator_core::peptide::{IsotopeLabels, ModSpec, Peptide, Site};
-use msspeculator_core::proforma::{
-    parse_library_rule, LibraryRule, ModificationRule, ModificationTarget,
+use msspeculator_core::peptide::{
+    IsotopeLabels, ModSpec, ModSpecError, Peptide, PeptideError, Site,
 };
-use msspeculator_core::{predict_precursors, Artifact, Precursor, Prediction, PreparedContext};
+use msspeculator_core::proforma::{
+    parse_library_rule, LibraryRule, ModificationRule, ModificationTarget, ProformaError,
+};
+use msspeculator_core::{
+    predict_precursors, Artifact, Precursor, PredictError, Prediction, PreparedContext,
+};
 
 use crate::decoy::{reorder_peptide, DecoyOrders};
+use crate::diann::DiannSink;
+use crate::error::{LibraryError, StreamError, WriteError};
+use crate::mzspeclib::{check_representable, MzSpecLibSink};
 use crate::peptide_library::{run_list, List};
 use crate::progress::{Phase, Reporter};
-use crate::proteome::{Digest, ProteinGroup, Proteins};
+use crate::proteome::{Digest, FastaError, ProteinGroup, Proteins};
 use crate::provenance::{resolve_provenance, write_sidecar, LibraryProvenance, Output};
 use crate::request::{
     Decoys, Digestion, LibraryRequest, Modifications, PrecursorRules, PredictionSettings, Source,
@@ -26,6 +33,17 @@ use crate::request::{
 const CCS_IM_COEF: f64 = 1059.62245;
 const IM_GAS_MASS: f64 = 28.0;
 const INFERENCE_BATCH_SIZE: usize = 64;
+
+/// Bounds that are not a range of m/z.
+#[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
+pub enum MzRangeError {
+    #[error("precursor m/z range minimum must be finite and positive, got {value}")]
+    Minimum { value: f64 },
+    #[error("precursor m/z range maximum must be finite and positive, got {value}")]
+    Maximum { value: f64 },
+    #[error("precursor m/z range is reversed: {min}..={max}")]
+    Reversed { min: f64, max: f64 },
+}
 
 /// Which precursors a library keeps: those whose monoisotopic m/z lies in `mz_min..=mz_max`.
 ///
@@ -51,15 +69,18 @@ impl PrecursorMzRange {
     /// # Errors
     ///
     /// When either bound is non-finite or not positive, or `mz_max < mz_min`.
-    pub fn new(mz_min: f64, mz_max: f64) -> Result<Self> {
+    pub fn new(mz_min: f64, mz_max: f64) -> Result<Self, MzRangeError> {
         if !mz_min.is_finite() || mz_min <= 0.0 {
-            bail!("precursor m/z range minimum must be finite and positive, got {mz_min}");
+            return Err(MzRangeError::Minimum { value: mz_min });
         }
         if !mz_max.is_finite() || mz_max <= 0.0 {
-            bail!("precursor m/z range maximum must be finite and positive, got {mz_max}");
+            return Err(MzRangeError::Maximum { value: mz_max });
         }
         if mz_max < mz_min {
-            bail!("precursor m/z range is reversed: {mz_min}..={mz_max}");
+            return Err(MzRangeError::Reversed {
+                min: mz_min,
+                max: mz_max,
+            });
         }
         Ok(Self { mz_min, mz_max })
     }
@@ -94,16 +115,27 @@ pub struct LibraryFile<'a> {
     pub before_writing: Option<&'a dyn Fn(&LibraryProvenance)>,
 }
 
+/// An activation function the model code does not have.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("unsupported activation {name:?}; expected gelu, gelu_tanh, relu, or leaky_relu")]
+pub struct UnsupportedActivation {
+    pub name: String,
+}
+
 /// Apply a runtime activation override used for controlled inference benchmarks.
 /// The artifact remains unchanged on disk; only this loaded instance is modified.
-pub fn apply_activation_override(artifact: &mut Artifact, activation: Option<&str>) -> Result<()> {
+pub fn apply_activation_override(
+    artifact: &mut Artifact,
+    activation: Option<&str>,
+) -> Result<(), UnsupportedActivation> {
     if let Some(activation) = activation {
         match activation {
             "gelu" | "gelu_tanh" | "relu" | "leaky_relu" => {}
-            other => bail!(
-                "unsupported activation {:?}; expected gelu, gelu_tanh, relu, or leaky_relu",
-                other
-            ),
+            other => {
+                return Err(UnsupportedActivation {
+                    name: other.to_string(),
+                })
+            }
         }
         artifact.meta.config.activation = activation.to_string();
     }
@@ -121,7 +153,7 @@ pub(crate) struct LoadedModel {
 pub(crate) fn load_model(
     settings: &PredictionSettings<'_>,
     reporter: &Reporter<'_>,
-) -> Result<LoadedModel> {
+) -> Result<LoadedModel, LibraryError> {
     // Reading an artifact reports nothing on the way, so there is no total to give.
     reporter.at(Phase::Loading, 0, 0);
     let started = Instant::now();
@@ -179,8 +211,8 @@ pub(crate) fn output_spelling(path: &Path) -> (LibraryFormat, bool) {
 ///
 /// The mirror of the `.gz` decision [`write_library`] makes when it builds its sink, and here
 /// beside it so the two cannot come to different answers about one suffix.
-pub(crate) fn open_library(path: &Path) -> Result<Box<dyn BufRead>> {
-    let file = File::open(path).with_context(|| format!("reading {}", path.display()))?;
+pub(crate) fn open_library(path: &Path) -> std::io::Result<Box<dyn BufRead>> {
+    let file = File::open(path)?;
     let (_, compressed) = output_spelling(path);
     Ok(if compressed {
         Box::new(BufReader::new(flate2::read::GzDecoder::new(file)))
@@ -240,14 +272,19 @@ pub struct SpectrumRow<'a> {
 /// `Send` because prediction and serialization run on separate threads: workers predict while the
 /// sink writes, so the sink is moved into the writer thread. A sink that cannot cross that move
 /// would serialize the two halves of the job against each other.
+///
+/// An error ends the build, and [`stream_library`] returns it as [`StreamError::Sink`].
 pub trait LibrarySink: Send {
+    /// [`Infallible`](std::convert::Infallible) for a sink that cannot fail.
+    type Error: std::error::Error + Send + 'static;
+
     /// Called once, before any spectrum, with what produced this library. A format that has
     /// nowhere to record provenance ignores the argument; one that does can embed it whole.
-    fn header(&mut self, provenance: &LibraryProvenance) -> Result<()>;
-    fn spectrum(&mut self, row: &SpectrumRow<'_>) -> Result<()>;
+    fn header(&mut self, provenance: &LibraryProvenance) -> Result<(), Self::Error>;
+    fn spectrum(&mut self, row: &SpectrumRow<'_>) -> Result<(), Self::Error>;
     /// Flush the stream. Called once, after the last spectrum: a buffered library that is never
     /// flushed is a truncated library.
-    fn finish(&mut self) -> Result<()>;
+    fn finish(&mut self) -> Result<(), Self::Error>;
 }
 
 #[derive(Clone, Debug, Default)]
@@ -307,7 +344,7 @@ fn precursor_charges(
     peptide: &Peptide,
     charges: &[i64],
     range: Option<PrecursorMzRange>,
-) -> Result<Vec<i64>> {
+) -> Result<Vec<i64>, PeptideError> {
     let Some(range) = range else {
         return Ok(charges.to_vec());
     };
@@ -329,7 +366,7 @@ fn precursor_charges(
 /// A decoy shares its target's charge list, which is only right while it shares its mass.
 ///
 /// The tolerance is for the rounding of the same sum in another order.
-fn assert_same_mass(target: &Peptide, decoy: &Peptide) -> Result<()> {
+fn assert_same_mass(target: &Peptide, decoy: &Peptide) -> Result<(), PeptideError> {
     let target_mass: f64 = target.residue_masses()?.iter().sum();
     let decoy_mass: f64 = decoy.residue_masses()?.iter().sum();
     assert!(
@@ -341,6 +378,34 @@ fn assert_same_mass(target: &Peptide, decoy: &Peptide) -> Result<()> {
     Ok(())
 }
 
+/// Why the modification rules of a library cannot be applied.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum RuleError {
+    #[error(transparent)]
+    Notation(#[from] ProformaError),
+    #[error(
+        "variable label rule {rule:?} repeats a fixed label ({fixed}); a label is either fixed \
+         or variable"
+    )]
+    LabelAlreadyFixed { rule: String, fixed: String },
+    #[error("variable label rule {rule:?} is given twice")]
+    LabelRepeated { rule: String },
+    #[error(
+        "fixed and variable modification rules overlap ({fixed:?} and {variable:?}); use \
+         --no-fixed-mods or choose disjoint targets"
+    )]
+    Overlap {
+        fixed: ModificationTarget,
+        variable: ModificationTarget,
+    },
+    #[error("modification [{modification}] cannot be combined with the global label {label}")]
+    LabelOnModification {
+        modification: String,
+        label: String,
+        source: ModSpecError,
+    },
+}
+
 /// The `--fixed-mod` and `--variable-mod` rules, split by kind as the digest applies them.
 struct LibraryRules {
     fixed: Vec<ModificationRule>,
@@ -350,7 +415,10 @@ struct LibraryRules {
     label_states: Vec<IsotopeLabels>,
 }
 
-fn library_rules(fixed_mods: &[String], variable_mods: &[String]) -> Result<LibraryRules> {
+fn library_rules(
+    fixed_mods: &[String],
+    variable_mods: &[String],
+) -> Result<LibraryRules, RuleError> {
     let mut fixed = Vec::with_capacity(fixed_mods.len());
     let mut fixed_labels = IsotopeLabels::NATURAL;
     for rule in fixed_mods {
@@ -367,15 +435,14 @@ fn library_rules(fixed_mods: &[String], variable_mods: &[String]) -> Result<Libr
             LibraryRule::Site(site) => variable.push(site),
             LibraryRule::Labels(labels) => {
                 if labels.intersects(fixed_labels) {
-                    bail!(
-                        "variable label rule {rule:?} repeats a fixed label ({}); a label is \
-                         either fixed or variable",
-                        fixed_labels.render()
-                    );
+                    return Err(RuleError::LabelAlreadyFixed {
+                        rule: rule.clone(),
+                        fixed: fixed_labels.render(),
+                    });
                 }
                 let state = fixed_labels.union(labels);
                 if label_states.contains(&state) {
-                    bail!("variable label rule {rule:?} is given twice");
+                    return Err(RuleError::LabelRepeated { rule: rule.clone() });
                 }
                 label_states.push(state);
             }
@@ -384,12 +451,10 @@ fn library_rules(fixed_mods: &[String], variable_mods: &[String]) -> Result<Libr
     for fixed_rule in &fixed {
         for variable_rule in &variable {
             if target_overlap(&fixed_rule.target, &variable_rule.target) {
-                bail!(
-                    "fixed and variable modification rules overlap ({:?} and {:?}); \
-                     use --no-fixed-mods or choose disjoint targets",
-                    fixed_rule.target,
-                    variable_rule.target
-                );
+                return Err(RuleError::Overlap {
+                    fixed: fixed_rule.target.clone(),
+                    variable: variable_rule.target.clone(),
+                });
             }
         }
     }
@@ -398,12 +463,11 @@ fn library_rules(fixed_mods: &[String], variable_mods: &[String]) -> Result<Libr
     for labels in &label_states {
         for label in labels.iter() {
             for site in fixed.iter().chain(&variable) {
-                site.spec.element_count(label.element()).with_context(|| {
-                    format!(
-                        "modification [{}] cannot be combined with the global label {}",
-                        site.spec.render(),
-                        label.render()
-                    )
+                let counted = site.spec.element_count(label.element());
+                counted.map_err(|source| RuleError::LabelOnModification {
+                    modification: site.spec.render(),
+                    label: label.render().to_string(),
+                    source,
                 })?;
             }
         }
@@ -424,7 +488,7 @@ fn modified_forms(
     sequence: &str,
     rules: &LibraryRules,
     max_variable: usize,
-) -> Result<Vec<Peptide>> {
+) -> Result<Vec<Peptide>, PeptideError> {
     let LibraryRules {
         fixed: fixed_rules,
         variable: variable_rules,
@@ -524,7 +588,7 @@ pub(crate) struct Supply<'a> {
 }
 
 /// Takes one entry, and says whether to go on.
-pub(crate) type Emit<'e, 'a> = &'e mut dyn FnMut(Entry<'a>) -> Result<bool>;
+pub(crate) type Emit<'e, 'a> = &'e mut dyn FnMut(Entry<'a>) -> Result<bool, LibraryError>;
 
 /// One peptidoform on its way to a worker, and from there to the writer.
 struct Queued<'a> {
@@ -540,13 +604,46 @@ struct Queued<'a> {
 
 type Predicted<'a> = (Queued<'a>, Vec<Prediction>);
 
+/// The model predicted a number no spectrum can have.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum SpectrumError {
+    #[error(
+        "non-physical precursor prediction for {peptide} charge {charge}: mz={mz}, rt={rt}, \
+         ccs={ccs}"
+    )]
+    Precursor {
+        peptide: String,
+        charge: i64,
+        mz: f64,
+        rt: f32,
+        ccs: f32,
+    },
+    #[error("non-physical mobility for {peptide} charge {charge}: {mobility}")]
+    Mobility {
+        peptide: String,
+        charge: i64,
+        mobility: f64,
+    },
+    #[error(
+        "invalid fragment for {peptide} charge {charge} at index {index}: mz={mz}, \
+         intensity={intensity}"
+    )]
+    Fragment {
+        peptide: String,
+        charge: i64,
+        index: usize,
+        mz: f64,
+        intensity: f64,
+    },
+}
+
 /// Validate one prediction and cap its transition list.
 fn spectrum_row<'a>(
     item: &'a Queued<'_>,
     charge_index: usize,
     prediction: &'a Prediction,
     max_fragments: Option<usize>,
-) -> Result<SpectrumRow<'a>> {
+) -> Result<SpectrumRow<'a>, SpectrumError> {
     // The identifier every refusal below names. ProForma rather than a format's own spelling, so
     // an error message does not speak DIA-NN at someone writing mzSpecLib.
     let proforma = prediction.peptide.as_str();
@@ -557,23 +654,21 @@ fn spectrum_row<'a>(
         || prediction.precursor_mz <= 0.0
         || prediction.ccs <= 0.0
     {
-        bail!(
-            "non-physical precursor prediction for {} charge {}: mz={}, rt={}, ccs={}",
-            proforma,
+        return Err(SpectrumError::Precursor {
+            peptide: proforma.to_string(),
             charge,
-            prediction.precursor_mz,
-            prediction.rt,
-            prediction.ccs
-        );
+            mz: prediction.precursor_mz,
+            rt: prediction.rt,
+            ccs: prediction.ccs,
+        });
     }
     let mobility = ccs_to_bruker_mobility(prediction.ccs as f64, charge, prediction.precursor_mz);
     if !mobility.is_finite() || mobility <= 0.0 {
-        bail!(
-            "non-physical mobility for {} charge {}: {}",
-            proforma,
+        return Err(SpectrumError::Mobility {
+            peptide: proforma.to_string(),
             charge,
-            mobility
-        );
+            mobility,
+        });
     }
     // Rank by intensity and keep the strongest `max_fragments`. Validation still runs over every
     // fragment below, including discarded ones: a non-physical m/z that happens to rank 16th is a
@@ -606,14 +701,13 @@ fn spectrum_row<'a>(
             || !intensity.is_finite()
             || !(0.0..=1.0).contains(&intensity)
         {
-            bail!(
-                "invalid fragment for {} charge {} at index {}: mz={}, intensity={}",
-                proforma,
+            return Err(SpectrumError::Fragment {
+                peptide: proforma.to_string(),
                 charge,
-                i,
-                fragment_mz,
-                intensity
-            );
+                index: i,
+                mz: fragment_mz,
+                intensity,
+            });
         }
         // Validated above, but outside the strongest `max_fragments`.
         if !keep[i] {
@@ -649,7 +743,7 @@ fn predict_batch<'a>(
     context: &PreparedContext,
     min_intensity: f64,
     batch: Vec<Queued<'a>>,
-) -> Result<Vec<Predicted<'a>>> {
+) -> Result<Vec<Predicted<'a>>, PredictError> {
     // Each peptidoform's charges are listed together, so the predictor encodes it once.
     let precursor_count = batch.iter().map(|item| item.charges.len()).sum();
     let mut precursors: Vec<Precursor<'_>> = Vec::with_capacity(precursor_count);
@@ -676,16 +770,17 @@ fn predict_batch<'a>(
     Ok(predicted)
 }
 
-fn write_predicted_batch(
-    sink: &mut dyn LibrarySink,
+fn write_predicted_batch<S: LibrarySink>(
+    sink: &mut S,
     stats: &mut LibraryStats,
     batch: &[Predicted<'_>],
     max_fragments: Option<usize>,
     precursor_mz_range: Option<PrecursorMzRange>,
-) -> Result<()> {
+) -> Result<(), StreamError<S::Error>> {
     for (item, predictions) in batch {
         for (charge_index, prediction) in predictions.iter().enumerate() {
-            let row = spectrum_row(item, charge_index, prediction, max_fragments)?;
+            let row = spectrum_row(item, charge_index, prediction, max_fragments)
+                .map_err(LibraryError::from)?;
             // Targets only: a decoy sums the same residues in another order, so its m/z can differ
             // from its target's in the last bit.
             if let Some(range) = precursor_mz_range {
@@ -702,7 +797,7 @@ fn write_predicted_batch(
             stats.precursors += 1;
             stats.decoys += usize::from(row.decoy);
             stats.fragments += row.peaks.len();
-            sink.spectrum(&row)?;
+            sink.spectrum(&row).map_err(StreamError::Sink)?;
         }
     }
     Ok(())
@@ -743,9 +838,9 @@ struct Left {
 fn queue_entries<'a>(
     decoys: Decoys,
     supply: &Supply<'_>,
-    feed: impl FnOnce(Emit<'_, 'a>) -> Result<()>,
+    feed: impl FnOnce(Emit<'_, 'a>) -> Result<(), LibraryError>,
     work_tx: mpsc::SyncSender<Vec<Queued<'a>>>,
-) -> Result<Left> {
+) -> Result<Left, LibraryError> {
     let mut queue = Queue {
         pending: BTreeMap::new(),
         work_tx,
@@ -820,16 +915,55 @@ fn queue_entries<'a>(
 ///
 /// # Errors
 ///
-/// A length or charge the model cannot take is reported before the sink is first called.
-pub fn stream_library(
+/// [`StreamError::Sink`] holds what the sink returned, and [`StreamError::Library`] everything
+/// else. A length or charge the model cannot take is reported before the sink is first called.
+///
+/// # Panics
+///
+/// When the sink does.
+pub fn stream_library<S: LibrarySink>(
     request: &LibraryRequest<'_>,
-    sink: impl LibrarySink + 'static,
-) -> Result<LibraryStats> {
-    run_library(request, None, |_| Ok(Box::new(sink))).map(|(stats, _)| stats)
+    sink: S,
+) -> Result<LibraryStats, StreamError<S::Error>> {
+    run_library(request, None, |_| Ok(sink)).map(|(stats, _)| stats)
+}
+
+/// The writer of whichever format the output path asks for.
+enum FileSink<W: Write> {
+    Diann(DiannSink<W>),
+    MzSpecLib(MzSpecLibSink<W>),
+}
+
+impl<W: Write + Send> LibrarySink for FileSink<W> {
+    type Error = WriteError;
+
+    fn header(&mut self, provenance: &LibraryProvenance) -> Result<(), WriteError> {
+        match self {
+            Self::Diann(sink) => Ok(sink.header(provenance)?),
+            Self::MzSpecLib(sink) => Ok(sink.header(provenance)?),
+        }
+    }
+
+    fn spectrum(&mut self, row: &SpectrumRow<'_>) -> Result<(), WriteError> {
+        match self {
+            Self::Diann(sink) => Ok(sink.spectrum(row)?),
+            Self::MzSpecLib(sink) => Ok(sink.spectrum(row)?),
+        }
+    }
+
+    fn finish(&mut self) -> Result<(), WriteError> {
+        match self {
+            Self::Diann(sink) => Ok(sink.finish()?),
+            Self::MzSpecLib(sink) => Ok(sink.finish()?),
+        }
+    }
 }
 
 /// Generate a library and write it to `file.out`, picking the format from the path.
-pub fn write_library(request: &LibraryRequest<'_>, file: &LibraryFile<'_>) -> Result<LibraryStats> {
+pub fn write_library(
+    request: &LibraryRequest<'_>,
+    file: &LibraryFile<'_>,
+) -> Result<LibraryStats, WriteError> {
     let (format, compressed) = output_spelling(file.out);
     if format == LibraryFormat::DiannTsv {
         match &request.source {
@@ -838,18 +972,16 @@ pub fn write_library(request: &LibraryRequest<'_>, file: &LibraryFile<'_>) -> Re
             // file is created.
             Source::Fasta { modifications, .. } => {
                 for rule in modifications.fixed.iter().chain(modifications.variable) {
-                    if matches!(parse_library_rule(rule)?, LibraryRule::Labels(_)) {
-                        bail!(
-                            "global label rule {rule:?} needs mzSpecLib output (.mzspeclib.txt or \
-                             .mzspeclib); DIA-NN TSV has no spelling for it"
-                        );
+                    let parsed = parse_library_rule(rule)
+                        .map_err(|error| LibraryError::Rules(error.into()))?;
+                    if matches!(parsed, LibraryRule::Labels(_)) {
+                        return Err(WriteError::LabelNeedsMzSpecLib { rule: rule.clone() });
                     }
                 }
             }
-            Source::Table(_) | Source::Peptides(_) => bail!(
-                "peptide input requires an .mzspeclib or .mzspeclib.txt output (optionally .gz) \
-                 to retain decoy_group"
-            ),
+            Source::Table(_) | Source::Peptides(_) => {
+                return Err(WriteError::PeptidesNeedMzSpecLib)
+            }
         }
     }
     let out_path = file.out.to_path_buf();
@@ -857,7 +989,7 @@ pub fn write_library(request: &LibraryRequest<'_>, file: &LibraryFile<'_>) -> Re
     // Passed as a thunk rather than a ready-made sink: creating the file truncates it, and every
     // check in `run_library` happens before this runs. A typo in a regeneration command must not
     // destroy the library it was meant to replace.
-    let make_sink = move |provenance: &LibraryProvenance| -> Result<Box<dyn LibrarySink>> {
+    let make_sink = move |provenance: &LibraryProvenance| {
         // Last look at the old file. Anything the caller wants to say about what it is replacing
         // has to be said here, one statement before it stops existing.
         if let Some(report) = before_writing {
@@ -867,10 +999,12 @@ pub fn write_library(request: &LibraryRequest<'_>, file: &LibraryFile<'_>) -> Re
         // this format cannot carry is a run that fails either way. The sink asks again; this is
         // the copy that runs while the old library still exists.
         if format == LibraryFormat::MzSpecLib {
-            crate::mzspeclib::check_representable(provenance)?;
+            check_representable(provenance)?;
         }
-        let file = File::create(&out_path)
-            .with_context(|| format!("creating library {}", out_path.display()))?;
+        let file = File::create(&out_path).map_err(|source| WriteError::Create {
+            path: out_path.clone(),
+            source,
+        })?;
         // A `.gz` suffix compresses in the writer thread rather than in a second pass, so the
         // uncompressed library never exists on disk; which is the whole point when a shard is
         // gigabytes and the scratch volume is not.
@@ -884,10 +1018,8 @@ pub fn write_library(request: &LibraryRequest<'_>, file: &LibraryFile<'_>) -> Re
         };
         let writer = BufWriter::new(stream);
         Ok(match format {
-            LibraryFormat::DiannTsv => Box::new(crate::diann::DiannSink { writer }),
-            LibraryFormat::MzSpecLib => {
-                Box::new(crate::mzspeclib::MzSpecLibSink::new(writer, &out_path))
-            }
+            LibraryFormat::DiannTsv => FileSink::Diann(DiannSink { writer }),
+            LibraryFormat::MzSpecLib => FileSink::MzSpecLib(MzSpecLibSink::new(writer, &out_path)),
         })
     };
     let output = Output {
@@ -899,18 +1031,21 @@ pub fn write_library(request: &LibraryRequest<'_>, file: &LibraryFile<'_>) -> Re
     };
     let (stats, provenance) = run_library(request, Some(output), make_sink)?;
     if let Some(path) = file.config_out {
-        write_sidecar(path, &provenance, &stats)?;
+        write_sidecar(path, &provenance, &stats).map_err(|source| WriteError::Sidecar {
+            path: path.to_path_buf(),
+            source,
+        })?;
     }
     Ok(stats)
 }
 
 /// The whole job, with the output half optional.
-fn run_library(
+fn run_library<S: LibrarySink>(
     request: &LibraryRequest<'_>,
     output: Option<Output>,
-    make_sink: impl FnOnce(&LibraryProvenance) -> Result<Box<dyn LibrarySink>>,
-) -> Result<(LibraryStats, LibraryProvenance)> {
-    request.validate()?;
+    make_sink: impl FnOnce(&LibraryProvenance) -> Result<S, S::Error>,
+) -> Result<(LibraryStats, LibraryProvenance), StreamError<S::Error>> {
+    request.validate().map_err(LibraryError::from)?;
     match &request.source {
         Source::Fasta {
             path,
@@ -931,22 +1066,23 @@ fn run_library(
     }
 }
 
-fn run_fasta(
+fn run_fasta<S: LibrarySink>(
     request: &LibraryRequest<'_>,
     fasta: &Path,
     digestion: &Digestion,
     modifications: &Modifications<'_>,
     precursors: &PrecursorRules,
     output: Option<Output>,
-    make_sink: impl FnOnce(&LibraryProvenance) -> Result<Box<dyn LibrarySink>>,
-) -> Result<(LibraryStats, LibraryProvenance)> {
-    let rules = library_rules(modifications.fixed, modifications.variable)?;
+    make_sink: impl FnOnce(&LibraryProvenance) -> Result<S, S::Error>,
+) -> Result<(LibraryStats, LibraryProvenance), StreamError<S::Error>> {
+    let rules =
+        library_rules(modifications.fixed, modifications.variable).map_err(LibraryError::from)?;
     let reporter = Reporter::new(request.progress);
     let started = Instant::now();
-    let digest = Digest::read(fasta, digestion, &reporter)?;
-    let Some(longest) = digest.longest() else {
-        bail!("FASTA digest produced no peptides");
-    };
+    let digest = Digest::read(fasta, digestion, &reporter).map_err(LibraryError::from)?;
+    let longest = digest
+        .longest()
+        .ok_or(LibraryError::Fasta(FastaError::NoPeptides))?;
     let stats = LibraryStats {
         proteins: digest.proteins(),
         peptides: digest.len(),
@@ -955,10 +1091,15 @@ fn run_fasta(
     };
     let model = load_model(&request.prediction, &reporter)?;
     let limits = &model.artifact.meta.config;
-    limits.check_charge(precursors.max_charge)?;
+    limits
+        .check_charge(precursors.max_charge)
+        .map_err(LibraryError::MaxCharge)?;
     limits
         .check_length(longest.len())
-        .with_context(|| format!("cannot predict {longest}"))?;
+        .map_err(|source| LibraryError::LongestPeptide {
+            peptide: longest.to_string(),
+            source,
+        })?;
     let charges: Vec<i64> = (precursors.min_charge..=precursors.max_charge).collect();
     let supply = Supply {
         stats,
@@ -999,21 +1140,21 @@ fn run_fasta(
 ///
 /// This thread feeds the workers, and they feed the writer. The bounded queues keep a FASTA's
 /// peptidoforms from piling up.
-pub(crate) fn run_supply<'a>(
+pub(crate) fn run_supply<'a, S: LibrarySink>(
     request: &LibraryRequest<'_>,
     supply: Supply<'_>,
     model: LoadedModel,
     reporter: &Reporter<'_>,
     output: Option<Output>,
-    make_sink: impl FnOnce(&LibraryProvenance) -> Result<Box<dyn LibrarySink>>,
-    feed: impl FnOnce(Emit<'_, 'a>) -> Result<()>,
-) -> Result<(LibraryStats, LibraryProvenance)> {
+    make_sink: impl FnOnce(&LibraryProvenance) -> Result<S, S::Error>,
+    feed: impl FnOnce(Emit<'_, 'a>) -> Result<(), LibraryError>,
+) -> Result<(LibraryStats, LibraryProvenance), StreamError<S::Error>> {
     let started = Instant::now();
     let total = supply.stats.peptides as u64;
     reporter.at(Phase::Predicting, 0, total);
     let provenance = resolve_provenance(request, output, &model.artifact, &model.digest)?;
-    let mut sink = make_sink(&provenance)?;
-    sink.header(&provenance)?;
+    let mut sink = make_sink(&provenance).map_err(StreamError::Sink)?;
+    sink.header(&provenance).map_err(StreamError::Sink)?;
 
     let worker_count = worker_count();
     let (work_tx, work_rx) = mpsc::sync_channel::<Vec<Queued<'a>>>(worker_count * 2);
@@ -1027,12 +1168,13 @@ pub(crate) fn run_supply<'a>(
     let mz_range = supply.mz_range;
     let mut stats = supply.stats.clone();
     let (mut stats, left) = thread::scope(|scope| {
-        let writer = scope.spawn(move || -> Result<LibraryStats> {
+        let writer = scope.spawn(move || {
             for batch in result_rx {
-                let batch: Vec<Predicted<'_>> = batch?;
-                write_predicted_batch(sink.as_mut(), &mut stats, &batch, max_fragments, mz_range)?;
+                let batch: Result<Vec<Predicted<'_>>, PredictError> = batch;
+                let batch = batch.map_err(LibraryError::from)?;
+                write_predicted_batch(&mut sink, &mut stats, &batch, max_fragments, mz_range)?;
             }
-            sink.finish()?;
+            sink.finish().map_err(StreamError::Sink)?;
             Ok(stats)
         });
         let workers: Vec<_> = (0..worker_count)
@@ -1056,12 +1198,11 @@ pub(crate) fn run_supply<'a>(
         drop(result_tx);
         let left = queue_entries(request.decoys, &supply, feed, work_tx);
         for worker in workers {
-            let joined = worker.join();
-            joined.map_err(|_| anyhow::anyhow!("inference worker panicked"))?;
+            worker.join().unwrap_or_else(|panic| resume_unwind(panic));
         }
-        let written = writer.join();
-        let stats = written.map_err(|_| anyhow::anyhow!("library writer panicked"))??;
-        anyhow::Ok((stats, left?))
+        let written: Result<LibraryStats, StreamError<S::Error>> =
+            writer.join().unwrap_or_else(|panic| resume_unwind(panic));
+        Ok::<_, StreamError<S::Error>>((written?, left?))
     })?;
     if left.without_decoy > 0 {
         eprintln!(
@@ -1094,9 +1235,12 @@ fn worker_count() -> usize {
 pub(crate) mod tests {
     use super::*;
     use crate::progress::Progress;
+    use crate::request::RequestError;
     use crate::scratch::Scratch;
+    use msspeculator_core::artifact::LimitError;
     use msspeculator_core::proforma::parse_modification_rule;
     use msspeculator_core::{BuiltinModel, ModelSource};
+    use std::convert::Infallible;
 
     /// What an embedding caller looks like: keeps the rows, writes nothing.
     ///
@@ -1118,7 +1262,9 @@ pub(crate) mod tests {
     struct CollectingSink(Arc<Mutex<Collected>>);
 
     impl LibrarySink for CollectingSink {
-        fn header(&mut self, provenance: &LibraryProvenance) -> Result<()> {
+        type Error = Infallible;
+
+        fn header(&mut self, provenance: &LibraryProvenance) -> Result<(), Infallible> {
             let mut collected = self.0.lock().expect("collector mutex poisoned");
             // Asserted through the typed provenance, not through JSON: reaching back through a
             // `Value` here would be reaching past the interface this whole split exists to give.
@@ -1127,7 +1273,7 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn spectrum(&mut self, row: &SpectrumRow<'_>) -> Result<()> {
+        fn spectrum(&mut self, row: &SpectrumRow<'_>) -> Result<(), Infallible> {
             let mut collected = self.0.lock().expect("collector mutex poisoned");
             collected
                 .rows
@@ -1144,7 +1290,7 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn finish(&mut self) -> Result<()> {
+        fn finish(&mut self) -> Result<(), Infallible> {
             self.0.lock().expect("collector mutex poisoned").finished += 1;
             Ok(())
         }
@@ -1324,16 +1470,26 @@ pub(crate) mod tests {
     fn a_sink_that_fails_stops_the_build_instead_of_hanging_it() {
         struct FailingSink;
 
+        #[derive(Debug, thiserror::Error)]
+        #[error("no space left on device")]
+        struct Full {
+            precursor_charge: i64,
+        }
+
         impl LibrarySink for FailingSink {
-            fn header(&mut self, _: &LibraryProvenance) -> Result<()> {
+            type Error = Full;
+
+            fn header(&mut self, _: &LibraryProvenance) -> Result<(), Full> {
                 Ok(())
             }
 
-            fn spectrum(&mut self, _: &SpectrumRow<'_>) -> Result<()> {
-                bail!("no space left on device")
+            fn spectrum(&mut self, row: &SpectrumRow<'_>) -> Result<(), Full> {
+                Err(Full {
+                    precursor_charge: row.charge,
+                })
             }
 
-            fn finish(&mut self) -> Result<()> {
+            fn finish(&mut self) -> Result<(), Full> {
                 Ok(())
             }
         }
@@ -1356,8 +1512,20 @@ pub(crate) mod tests {
         digestion.max_length = 10;
         let error = stream_library(&request, FailingSink).unwrap_err();
         assert!(
-            error.to_string().contains("no space left"),
+            matches!(
+                error,
+                StreamError::Sink(Full {
+                    precursor_charge: 2
+                })
+            ),
             "the sink's own error should survive: {error}"
+        );
+
+        request.fasta_mut().2.max_charge = 12;
+        let error = stream_library(&request, FailingSink).unwrap_err();
+        assert!(
+            matches!(error, StreamError::Library(LibraryError::MaxCharge(_))),
+            "{error}"
         );
     }
 
@@ -1433,16 +1601,27 @@ pub(crate) mod tests {
         too_charged.fasta_mut().2.max_charge = 12;
         let mut too_long = fasta_request(fasta.path());
         too_long.fasta_mut().0.max_length = 100;
-        for (request, reason) in [
-            (unusable, "min_intensity"),
-            (too_charged, "charge 12 is out of range"),
-            (too_long, "peptide length 81 is out of range"),
-        ] {
-            let error = write_library(&request, &file(out.path())).unwrap_err();
-            assert!(format!("{error:#}").contains(reason), "{error:#}");
+        let refusal = |request| {
+            let error = write_library(request, &file(out.path())).unwrap_err();
             let kept = std::fs::read_to_string(out.path()).unwrap();
             assert_eq!(kept, "EXISTING LIBRARY\n");
-        }
+            match error {
+                WriteError::Library(error) => error,
+                other => panic!("{other}"),
+            }
+        };
+        assert!(matches!(
+            refusal(&unusable),
+            LibraryError::Request(RequestError::MinIntensity { .. })
+        ));
+        assert!(matches!(
+            refusal(&too_charged),
+            LibraryError::MaxCharge(LimitError::Charge { charge: 12, .. })
+        ));
+        let LibraryError::LongestPeptide { source, .. } = refusal(&too_long) else {
+            panic!("the peptide was not refused")
+        };
+        assert!(matches!(source, LimitError::Length { residues: 81, .. }));
     }
 
     /// Unlike a reversal, a shuffle can give two peptides one decoy. `GAAMK` and `GAMAK` leave a
@@ -1584,7 +1763,10 @@ pub(crate) mod tests {
         let error = library_rules(&strings(&["<15N>"]), &strings(&["M[+15.994915]"]))
             .err()
             .expect("label over a mass-only delta");
-        assert!(format!("{error:#}").contains("<15N>"), "{error:#}");
+        assert!(
+            matches!(&error, RuleError::LabelOnModification { label, .. } if label == "<15N>"),
+            "{error}"
+        );
         // A label is fixed or variable, not both; and a variable label is given once.
         assert!(library_rules(&strings(&["<15N>"]), &strings(&["<15N>"])).is_err());
         assert!(library_rules(&strings(&["<15N>"]), &strings(&["<13C><15N>"])).is_err());
