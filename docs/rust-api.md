@@ -153,27 +153,35 @@ one peptide first, load the model and call `artifact.meta.config.check_precursor
 
 ### Take the settings from a user
 
-`LibrarySettings` holds what a user can choose, each field optional, and reads from a configuration
-file with serde. `LibraryFlags` is the same settings as command-line flags,
-the ones `msspeculator-cli library` has. `or` puts one source of settings over another, and
-`resolve` fills in the defaults:
+`LibrarySettings` holds what a user can choose, each field optional, in two groups: `digest`, how to
+make precursors of a FASTA, and `prediction`, how to predict any precursors and their decoys. Each
+group is a section of a configuration file, read with serde, and a set of command-line flags, those
+of `msspeculator-cli library`. `or` puts one source of settings over another, and `resolve` fills in
+the defaults:
 
 ```rust,ignore
 /// What this program wants different.
 fn ours() -> LibrarySettings {
-    LibrarySettings { decoys: Some(true), ..Default::default() }
+    LibrarySettings {
+        prediction: PredictionOptions { decoys: Some(true), ..Default::default() },
+        ..Default::default()
+    }
 }
 
 #[derive(clap::Parser)]
 #[command(mut_args(|arg| ours().show_default(arg)))]
 struct Args {
+    fasta: PathBuf,
     #[command(flatten)]
-    library: LibraryFlags,
+    library: LibrarySettings,
 }
 
-let settings = args.library.settings().or(config_file).or(ours()).resolve()?;
-let request = settings.request(settings.fasta(&fasta));
+let settings = args.library.or(config_file).or(ours());
+let digest = settings.digest.resolve()?;
+let request = settings.prediction.resolve()?.request(digest.fasta(&args.fasta));
 ```
+
+A command that takes a list of peptides flattens `PredictionOptions` alone.
 
 ## Check what a library was built from
 

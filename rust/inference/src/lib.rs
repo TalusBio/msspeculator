@@ -33,4 +33,7 @@ pub use request::{
     DecoyGroup, Decoys, Digestion, GroupMembers, LibraryRequest, Modifications, PeptideEntry,
     PrecursorRules, PredictionSettings, Source,
 };
-pub use settings::{DecoyMethod, LibraryFlags, LibrarySettings, ResolvedSettings};
+pub use settings::{
+    DecoyMethod, DigestOptions, LibrarySettings, PredictionOptions, ResolvedDigest,
+    ResolvedPrediction,
+};

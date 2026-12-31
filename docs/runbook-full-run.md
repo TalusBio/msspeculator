@@ -78,7 +78,7 @@ downloaded checkpoint:
 
 ```bash
 cargo run -q --release -p msspeculator-cli -- \
-  library --fasta smoke.fasta --out library.mzspeclib.txt.gz \
+  library fasta smoke.fasta --out library.mzspeclib.txt.gz \
   --ms-context "Lumos::FTMS::HCD::30"
 ```
 
