@@ -334,9 +334,13 @@ impl<W: Write + Send> LibrarySink for MzSpecLibSink<W> {
         )?;
         // The protein group is one attribute per member, not one joined string: a reader that
         // wants the group can rebuild it, and one that wants an accession cannot unjoin it.
-        for protein in row.proteins.iter() {
-            writeln!(self.writer, "MS:1000885|protein accession={protein}")?;
-        }
+        let mut written = Ok(());
+        row.proteins.each(|protein| {
+            if written.is_ok() {
+                written = writeln!(self.writer, "MS:1000885|protein accession={protein}");
+            }
+        });
+        written?;
         writeln!(self.writer, "<Peaks>")?;
         // Peak lists are m/z ordered here; our fragments come out in (position, ion type) order.
         // Ties broken by original index so a regenerated library is byte-identical.
@@ -378,11 +382,7 @@ mod tests {
         SpectrumRow { irt, ..row() }
     }
 
-    /// The same shape the digest hands out: an identifier table plus this peptide's indices into
-    /// it, so the writer tests run the arrangement production runs.
-    static IDENTIFIERS: std::sync::LazyLock<Vec<String>> =
-        std::sync::LazyLock::new(|| vec!["P1".to_string(), "P2".to_string()]);
-    static MEMBERS: [u32; 2] = [0, 1];
+    static PROTEINS: [&str; 2] = ["P1", "P2"];
     static PEPTIDE: std::sync::LazyLock<msspeculator_core::peptide::Peptide> =
         std::sync::LazyLock::new(|| {
             msspeculator_core::peptide::Peptide::new("PEPTIDEK".to_string(), Vec::new())
@@ -391,7 +391,7 @@ mod tests {
     fn row() -> SpectrumRow<'static> {
         SpectrumRow {
             stripped: Residues::target("PEPTIDEK"),
-            proteins: ProteinGroup::new(&IDENTIFIERS, &MEMBERS, false),
+            proteins: ProteinGroup::new(&PROTEINS, false),
             peptide: &PEPTIDE,
             proforma: "PEPTIDEK",
             decoy: false,

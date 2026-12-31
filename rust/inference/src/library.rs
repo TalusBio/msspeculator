@@ -11,94 +11,24 @@ use msspeculator_core::peptide::{IsotopeLabels, ModSpec, Peptide, Site};
 use msspeculator_core::proforma::{
     parse_library_rule, LibraryRule, ModificationRule, ModificationTarget,
 };
-use msspeculator_core::{
-    predict_precursors, Artifact, ModelSource, MsContext, Precursor, Prediction, PreparedContext,
-};
+use msspeculator_core::{predict_precursors, Artifact, Precursor, Prediction, PreparedContext};
 
-use crate::progress::{Phase, ProgressFn, Reporter};
-use crate::proteome::{peptides, Digest, DigestRules, PeptideRef, ProteinGroup, Residues};
+use crate::peptide_library::{run_list, List};
+use crate::progress::{Phase, Reporter};
+use crate::proteome::{peptides, Digest, PeptideRef, ProteinGroup, Residues};
 use crate::provenance::{resolve_provenance, write_sidecar, LibraryProvenance, Output};
+use crate::request::{
+    Decoys, Digestion, LibraryRequest, Modifications, PrecursorRules, PredictionSettings, Source,
+};
 
 const CCS_IM_COEF: f64 = 1059.62245;
 const IM_GAS_MASS: f64 = 28.0;
 const INFERENCE_BATCH_SIZE: usize = 64;
 
-/// Everything that decides what the library *contains*, with nothing about where it goes.
-///
-/// Split from [`LibraryOptions`] so a caller with its own [`LibrarySink`] can generate a library
-/// without inventing an output path to satisfy fields it will never use. See [`stream_library`].
-pub struct StreamOptions<'a> {
-    /// Built-in or file-backed model. The CLI converts its string option before calling this API.
-    pub model: ModelSource,
-    pub fasta: &'a Path,
-    pub activation: Option<&'a str>,
-    pub ms_context: Option<&'a MsContext>,
-    pub chrom_context: Option<&'a str>,
-    pub min_intensity: f64,
-    pub missed_cleavages: usize,
-    pub min_length: usize,
-    pub max_length: usize,
-    pub min_charge: i64,
-    pub max_charge: i64,
-    /// Emit only the precursors this range keeps, or every precursor when `None`.
-    ///
-    /// Applied before prediction: a precursor outside the range is never predicted, and a
-    /// modified form with no charge inside it is never queued, target or decoy.
-    pub precursor_mz_range: Option<PrecursorMzRange>,
-    /// Fixed rules: site modifications (`C[UNIMOD:4]`) or global isotope labels (`<15N>`), which
-    /// label every peptide.
-    pub fixed_mods: &'a [String],
-    /// Variable rules, same syntax. A variable global label emits each peptide both unlabelled and
-    /// labelled, and does not count toward `max_variable_mods`.
-    pub variable_mods: &'a [String],
-    /// Maximum variable site placements per peptide; global labels are not placements.
-    pub max_variable_mods: usize,
-    /// Emit at most this many of the strongest fragments per precursor, or all of them when
-    /// `None`. Applied after `min_intensity`, so both bound the transition list independently.
-    pub max_fragments: Option<usize>,
-    /// Add pseudo-reversed peptide decoys. A decoy whose stripped sequence is already a target is
-    /// skipped; two decoys cannot collide with each other, since reversing is an involution.
-    pub generate_decoys: bool,
-    /// Called as the build advances, or `None` to report nothing.
-    ///
-    /// Bounded, but not tied to any clock: a build reports thousands of times rather than
-    /// millions, and each phase reports both of its ends. A callback that writes a log line wants
-    /// its own throttle. [`Progress`](crate::Progress) says what each phase counts.
-    pub progress: Option<&'a ProgressFn<'a>>,
-}
-
-impl StreamOptions<'_> {
-    /// The settings that can be refused without reading anything, checked on the type that holds
-    /// them so a caller can ask before committing to a run.
-    pub fn validate(&self) -> Result<()> {
-        if !(0.0..=1.0).contains(&self.min_intensity) {
-            bail!(
-                "min_intensity must be in [0, 1], got {}",
-                self.min_intensity
-            );
-        }
-        if self.min_charge < 1 || self.max_charge < self.min_charge {
-            bail!(
-                "invalid charge range {}..={}",
-                self.min_charge,
-                self.max_charge
-            );
-        }
-        if self.min_length < 2 || self.max_length < self.min_length {
-            bail!(
-                "invalid peptide length range {}..={}",
-                self.min_length,
-                self.max_length
-            );
-        }
-        Ok(())
-    }
-}
-
 /// Which precursors a library keeps: those whose monoisotopic m/z lies in `mz_min..=mz_max`.
 ///
 /// Fields are private and checked once, in the constructor, so a range that exists is a range
-/// that makes sense: [`StreamOptions::validate`] has nothing left to refuse about it.
+/// that makes sense: [`LibraryRequest::validate`] has nothing left to refuse about it.
 ///
 /// ```
 /// use msspeculator_inference::library::PrecursorMzRange;
@@ -146,13 +76,8 @@ impl PrecursorMzRange {
     }
 }
 
-/// Generating a library and writing it to a file.
-///
-/// The file is what makes the extra fields meaningful: the path picks the format and the
-/// compression, and names the sidecar's subject. A caller supplying its own sink has none of
-/// those questions to answer and wants [`StreamOptions`] instead.
-pub struct LibraryOptions<'a> {
-    pub stream: StreamOptions<'a>,
+/// Where [`write_library`] puts a library. The path picks the format and the compression.
+pub struct LibraryFile<'a> {
     pub out: &'a Path,
     /// Where to write the resolved-configuration sidecar, or `None` to skip it.
     pub config_out: Option<&'a Path>,
@@ -181,6 +106,25 @@ pub fn apply_activation_override(artifact: &mut Artifact, activation: Option<&st
         artifact.meta.config.activation = activation.to_string();
     }
     Ok(())
+}
+
+/// The model as the settings ask for it, and the contexts resolved against it.
+pub(crate) struct LoadedModel {
+    pub artifact: Artifact,
+    pub digest: String,
+    pub context: PreparedContext,
+}
+
+pub(crate) fn load_model(settings: &PredictionSettings<'_>) -> Result<LoadedModel> {
+    let model = msspeculator_core::load_source(settings.model.clone())?;
+    let mut artifact = model.artifact;
+    apply_activation_override(&mut artifact, settings.activation)?;
+    let context = PreparedContext::new(&artifact, settings.ms_context, settings.chrom_context)?;
+    Ok(LoadedModel {
+        artifact,
+        digest: model.digest,
+        context,
+    })
 }
 
 /// Which serialization the library is written in.
@@ -837,41 +781,50 @@ fn queue_pending(
     }
 }
 
-/// Generate a library and hand every spectrum to `sink`, writing no file.
+/// Generate a library and hand every spectrum to `sink`.
 ///
 /// The counterpart to [`write_library`] for a caller that has somewhere better to put the rows
 /// than a file it would immediately parse back. The sink sees the same [`SpectrumRow`] values the
 /// bundled DIA-NN and mzSpecLib writers see, already validated and capped, and its `header`
 /// receives the provenance, so a caller keeps it without the sidecar.
+///
+/// # Errors
+///
+/// Input the model cannot take, or that the source's rules refuse, is reported before the sink is
+/// first called.
 pub fn stream_library(
-    opts: &StreamOptions<'_>,
+    request: &LibraryRequest<'_>,
     sink: impl LibrarySink + 'static,
 ) -> Result<LibraryStats> {
-    run_library(opts, None, |_| Ok(Box::new(sink))).map(|(stats, _)| stats)
+    run_library(request, None, |_| Ok(Box::new(sink))).map(|(stats, _)| stats)
 }
 
-/// Generate a library and write it to `opts.out`, picking the format from the path.
-pub fn write_library(opts: &LibraryOptions<'_>) -> Result<LibraryStats> {
-    let (format, compressed) = output_spelling(opts.out);
-    // DIA-NN's modified-peptide spelling has no global isotope label, so a labelled library
-    // written as DIA-NN TSV would be read back unlabelled. Refused before the file is created.
+/// Generate a library and write it to `file.out`, picking the format from the path.
+pub fn write_library(request: &LibraryRequest<'_>, file: &LibraryFile<'_>) -> Result<LibraryStats> {
+    let (format, compressed) = output_spelling(file.out);
     if format == LibraryFormat::DiannTsv {
-        for rule in opts
-            .stream
-            .fixed_mods
-            .iter()
-            .chain(opts.stream.variable_mods)
-        {
-            if matches!(parse_library_rule(rule)?, LibraryRule::Labels(_)) {
-                bail!(
-                    "global label rule {rule:?} needs mzSpecLib output (.mzspeclib.txt or \
-                     .mzspeclib); DIA-NN TSV has no spelling for it"
-                );
+        match &request.source {
+            // DIA-NN's modified-peptide spelling has no global isotope label, so a labelled
+            // library written as DIA-NN TSV would be read back unlabelled. Refused before the
+            // file is created.
+            Source::Fasta { modifications, .. } => {
+                for rule in modifications.fixed.iter().chain(modifications.variable) {
+                    if matches!(parse_library_rule(rule)?, LibraryRule::Labels(_)) {
+                        bail!(
+                            "global label rule {rule:?} needs mzSpecLib output (.mzspeclib.txt or \
+                             .mzspeclib); DIA-NN TSV has no spelling for it"
+                        );
+                    }
+                }
             }
+            Source::Table(_) | Source::Peptides(_) => bail!(
+                "peptide input requires an .mzspeclib or .mzspeclib.txt output (optionally .gz) \
+                 to retain decoy_group"
+            ),
         }
     }
-    let out_path = opts.out.to_path_buf();
-    let before_writing = opts.before_writing;
+    let out_path = file.out.to_path_buf();
+    let before_writing = file.before_writing;
     // Passed as a thunk rather than a ready-made sink: creating the file truncates it, and every
     // check in `run_library` happens before this runs. A typo in a regeneration command must not
     // destroy the library it was meant to replace.
@@ -909,14 +862,14 @@ pub fn write_library(opts: &LibraryOptions<'_>) -> Result<LibraryStats> {
         })
     };
     let output = Output {
-        path: opts.out.display().to_string(),
+        path: file.out.display().to_string(),
         format: format.name(),
         compressed,
         counts: None,
         timing: None,
     };
-    let (stats, provenance) = run_library(&opts.stream, Some(output), make_sink)?;
-    if let Some(path) = opts.config_out {
+    let (stats, provenance) = run_library(request, Some(output), make_sink)?;
+    if let Some(path) = file.config_out {
         write_sidecar(path, &provenance, &stats)?;
     }
     Ok(stats)
@@ -927,30 +880,51 @@ pub fn write_library(opts: &LibraryOptions<'_>) -> Result<LibraryStats> {
 /// Returns the provenance alongside the counts because the sidecar needs both, and resolving it
 /// twice would let the copy inside the library disagree with the copy beside it.
 fn run_library(
-    opts: &StreamOptions<'_>,
+    request: &LibraryRequest<'_>,
     output: Option<Output>,
     make_sink: impl FnOnce(&LibraryProvenance) -> Result<Box<dyn LibrarySink>>,
 ) -> Result<(LibraryStats, LibraryProvenance)> {
-    opts.validate()?;
+    request.validate()?;
+    match &request.source {
+        Source::Fasta {
+            path,
+            digestion,
+            modifications,
+            precursors,
+        } => run_fasta(
+            request,
+            path,
+            digestion,
+            modifications,
+            precursors,
+            output,
+            make_sink,
+        ),
+        Source::Table(path) => run_list(request, List::Table(path), output, make_sink),
+        Source::Peptides(groups) => run_list(request, List::Groups(groups), output, make_sink),
+    }
+}
+
+fn run_fasta(
+    request: &LibraryRequest<'_>,
+    fasta: &Path,
+    digestion: &Digestion,
+    modifications: &Modifications<'_>,
+    precursors: &PrecursorRules,
+    output: Option<Output>,
+    make_sink: impl FnOnce(&LibraryProvenance) -> Result<Box<dyn LibrarySink>>,
+) -> Result<(LibraryStats, LibraryProvenance)> {
     let LibraryRules {
         fixed: fixed_rules,
         variable: variable_rules,
         label_states,
-    } = library_rules(opts.fixed_mods, opts.variable_mods)?;
-    let reporter = Reporter::new(opts.progress);
+    } = library_rules(modifications.fixed, modifications.variable)?;
+    let reporter = Reporter::new(request.progress);
     let digest_started = Instant::now();
-    let digest = Arc::new(Digest::read(
-        opts.fasta,
-        &DigestRules {
-            missed_cleavages: opts.missed_cleavages,
-            min_length: opts.min_length,
-            max_length: opts.max_length,
-        },
-        &reporter,
-    )?);
-    if digest.is_empty() {
+    let digest = Arc::new(Digest::read(fasta, digestion, &reporter)?);
+    let Some(longest) = digest.longest() else {
         bail!("FASTA digest produced no peptides");
-    }
+    };
     let digest_elapsed = digest_started.elapsed();
     // The denominator for the rest of the build. Peptides rather than precursors: a peptide's
     // precursor count depends on how many modified forms it turns out to have, which is only
@@ -964,17 +938,23 @@ fn run_library(
     // with the proteome or the precursor count. Billed to the phase the callback already named,
     // so the three durations are disjoint and sum to the build.
     let load_started = Instant::now();
-    let model = msspeculator_core::load_source(opts.model.clone())?;
-    let mut artifact = model.artifact;
-    apply_activation_override(&mut artifact, opts.activation)?;
-    let context = PreparedContext::new(&artifact, opts.ms_context, opts.chrom_context)?;
+    let LoadedModel {
+        artifact,
+        digest: model_digest,
+        context,
+    } = load_model(&request.prediction)?;
     let load_elapsed = load_started.elapsed();
+    let limits = &artifact.meta.config;
+    limits.check_charge(precursors.max_charge)?;
+    limits
+        .check_length(longest.len())
+        .with_context(|| format!("cannot predict {longest}"))?;
     let predict_started = Instant::now();
     // The opening update, before the threads start and before provenance hashes the inputs. The
     // in-loop report below only fires once a peptide has been enumerated, so a build small enough
     // to finish inside one report interval would otherwise go from invisible to 100% in one step.
     reporter.at(Phase::Predicting, 0, total_peptides);
-    let charges = (opts.min_charge..=opts.max_charge).collect::<Vec<_>>();
+    let charges = (precursors.min_charge..=precursors.max_charge).collect::<Vec<_>>();
     let stats = LibraryStats {
         proteins: digest.proteins(),
         peptides: digest.peptides(),
@@ -998,14 +978,14 @@ fn run_library(
         mpsc::sync_channel::<Result<Vec<PredictedPeptide>>>(queue_capacity);
     let artifact = Arc::new(artifact);
 
-    // Copied out of `opts` before the threads start: the writer closure is `move`, so borrowing
-    // `opts` there would outlive it.
-    let max_fragments = opts.max_fragments;
-    let precursor_mz_range = opts.precursor_mz_range;
+    // Copied out of the request before the threads start: the writer closure is `move`, so
+    // borrowing the request there would outlive it.
+    let max_fragments = request.prediction.max_fragments;
+    let precursor_mz_range = precursors.mz_range;
     // Resolved before the first spectrum because an mzSpecLib header carries it, and a header is
     // the first thing on the stream. The sidecar reuses the same value, so the copy bundled in
     // the library and the copy beside it are the same copy.
-    let provenance = resolve_provenance(opts, output, &artifact, &model.digest)?;
+    let provenance = resolve_provenance(request, output, &artifact, &model_digest)?;
     // Everything that can fail on the way in has now run, so this is the first thing to touch the
     // filesystem. The header goes out here too, on this thread: it is the first bytes on the
     // stream either way, and writing it before the spawn means a broken header is an error from
@@ -1033,7 +1013,7 @@ fn run_library(
         let result_tx = result_tx.clone();
         let artifact = Arc::clone(&artifact);
         let context = context.clone();
-        let min_intensity = opts.min_intensity;
+        let min_intensity = request.prediction.min_intensity;
         worker_handles.push(thread::spawn(move || loop {
             let work = work_rx.lock().expect("work queue mutex poisoned").recv();
             match work {
@@ -1053,6 +1033,8 @@ fn run_library(
     // instead of reporting the error it already has.
     drop(work_rx);
 
+    // `validate` has refused shuffling, so any decoys here are pseudo-reversed.
+    let generate_decoys = request.decoys != Decoys::None;
     let mut next_decoy_group = 1usize;
     let mut precursors_outside_mz_range = 0usize;
     let mut pending: BTreeMap<usize, Vec<PendingPeptide>> = BTreeMap::new();
@@ -1066,7 +1048,7 @@ fn run_library(
             sequence,
             &fixed_rules,
             &variable_rules,
-            opts.max_variable_mods,
+            modifications.max_variable,
             &label_states,
         )?;
         // Whether this peptide contributes a decoy, decided without building one.
@@ -1076,13 +1058,12 @@ fn run_library(
         // therefore injective, therefore two distinct peptides can never reverse to the same
         // decoy. `pseudo_reverse_is_an_involution` pins that, and is what a change of decoy
         // method would break first.
-        let emit_decoy =
-            opts.generate_decoys && !digest.contains(Residues::pseudo_reversed(sequence));
+        let emit_decoy = generate_decoys && !digest.contains(Residues::pseudo_reversed(sequence));
         for peptide in target_forms {
             // Decided on the target alone and shared with its decoy, which has the same residues
             // and modifications and so the same mass: one charge list keeps the pair's group IDs
             // aligned by construction rather than by a second, equal computation.
-            let form_charges = precursor_charges(&peptide, &charges, opts.precursor_mz_range)?;
+            let form_charges = precursor_charges(&peptide, &charges, precursor_mz_range)?;
             let outside = charges.len() - form_charges.len();
             precursors_outside_mz_range += outside * (1 + usize::from(emit_decoy));
             // A form with no precursor in the range costs nothing: no encode, no head pass.
@@ -1093,13 +1074,13 @@ fn run_library(
             // precursor is its own target/decoy pair. Assigned even when the decoy is skipped, so
             // a target-only collision group stays distinguishable from a library built without
             // decoys.
-            let decoy_group_base = opts.generate_decoys.then(|| {
+            let decoy_group_base = generate_decoys.then(|| {
                 let base = next_decoy_group;
                 next_decoy_group += form_charges.len();
                 base
             });
             let decoy = emit_decoy.then(|| pseudo_reverse_peptide(&peptide));
-            if let (Some(decoy), Some(_)) = (&decoy, opts.precursor_mz_range) {
+            if let (Some(decoy), Some(_)) = (&decoy, precursor_mz_range) {
                 assert_same_mass(&peptide, decoy)?;
             }
             consumers_gone |= !queue_pending(
@@ -1180,6 +1161,7 @@ mod tests {
     use crate::progress::Progress;
     use crate::scratch::Scratch;
     use msspeculator_core::proforma::parse_modification_rule;
+    use msspeculator_core::{BuiltinModel, ModelSource};
 
     /// What an embedding caller looks like: keeps the rows, writes nothing.
     ///
@@ -1221,7 +1203,9 @@ mod tests {
                 row.decoy,
                 row.decoy_group,
             ));
-            collected.proteins = row.proteins.iter().map(|id| id.to_string()).collect();
+            collected.proteins.clear();
+            row.proteins
+                .each(|id| collected.proteins.push(id.to_string()));
             Ok(())
         }
 
@@ -1237,26 +1221,44 @@ mod tests {
         scratch
     }
 
-    fn stream_options(fasta: &Path) -> StreamOptions<'_> {
-        StreamOptions {
-            model: ModelSource::Builtin(msspeculator_core::BuiltinModel::SmallV0),
-            fasta,
-            activation: None,
-            ms_context: None,
-            chrom_context: None,
-            min_intensity: 0.01,
-            missed_cleavages: 0,
-            min_length: 9,
-            max_length: 9,
-            min_charge: 2,
-            max_charge: 2,
-            precursor_mz_range: None,
-            fixed_mods: &[],
-            variable_mods: &[],
-            max_variable_mods: 0,
-            max_fragments: None,
-            generate_decoys: false,
+    fn fasta_request(path: &Path) -> LibraryRequest<'_> {
+        LibraryRequest {
+            source: Source::Fasta {
+                path,
+                digestion: Digestion {
+                    missed_cleavages: 0,
+                    min_length: 9,
+                    max_length: 9,
+                },
+                modifications: Modifications {
+                    fixed: &[],
+                    variable: &[],
+                    max_variable: 0,
+                },
+                precursors: PrecursorRules {
+                    min_charge: 2,
+                    max_charge: 2,
+                    mz_range: None,
+                },
+            },
+            decoys: Decoys::None,
+            prediction: PredictionSettings {
+                model: ModelSource::Builtin(BuiltinModel::SmallV0),
+                activation: None,
+                ms_context: None,
+                chrom_context: None,
+                min_intensity: 0.01,
+                max_fragments: None,
+            },
             progress: None,
+        }
+    }
+
+    fn file(out: &Path) -> LibraryFile<'_> {
+        LibraryFile {
+            out,
+            config_out: None,
+            before_writing: None,
         }
     }
 
@@ -1289,11 +1291,11 @@ mod tests {
         let fasta = several_proteins();
         let seen = Mutex::new(Vec::new());
         let report = |progress: Progress| seen.lock().unwrap().push(progress);
-        let mut opts = stream_options(fasta.path());
-        opts.progress = Some(&report);
+        let mut request = fasta_request(fasta.path());
+        request.progress = Some(&report);
 
         let stats = stream_library(
-            &opts,
+            &request,
             CollectingSink(Arc::new(Mutex::new(Collected::default()))),
         )
         .unwrap();
@@ -1353,7 +1355,7 @@ mod tests {
     fn a_build_records_how_long_each_phase_took() {
         let fasta = tiny_fasta();
         let stats = stream_library(
-            &stream_options(fasta.path()),
+            &fasta_request(fasta.path()),
             CollectingSink(Arc::new(Mutex::new(Collected::default()))),
         )
         .unwrap();
@@ -1404,10 +1406,11 @@ mod tests {
         }
         std::fs::write(scratch.path(), text).unwrap();
 
-        let mut opts = stream_options(scratch.path());
-        opts.min_length = 10;
-        opts.max_length = 10;
-        let error = stream_library(&opts, FailingSink).unwrap_err();
+        let mut request = fasta_request(scratch.path());
+        let (digestion, _, _) = request.fasta_mut();
+        digestion.min_length = 10;
+        digestion.max_length = 10;
+        let error = stream_library(&request, FailingSink).unwrap_err();
         assert!(
             error.to_string().contains("no space left"),
             "the sink's own error should survive: {error}"
@@ -1422,7 +1425,7 @@ mod tests {
         std::fs::write(scratch.path(), ">weird;name desc\nPEPTIDEMR\n").unwrap();
         let collected = Arc::new(Mutex::new(Collected::default()));
         stream_library(
-            &stream_options(scratch.path()),
+            &fasta_request(scratch.path()),
             CollectingSink(Arc::clone(&collected)),
         )
         .unwrap();
@@ -1437,19 +1440,13 @@ mod tests {
         let collected = Arc::new(Mutex::new(Collected::default()));
 
         let streamed = stream_library(
-            &stream_options(fasta.path()),
+            &fasta_request(fasta.path()),
             CollectingSink(Arc::clone(&collected)),
         )
         .unwrap();
 
         let out = Scratch::new("library.tsv");
-        let written = write_library(&LibraryOptions {
-            stream: stream_options(fasta.path()),
-            out: out.path(),
-            config_out: None,
-            before_writing: None,
-        })
-        .unwrap();
+        let written = write_library(&fasta_request(fasta.path()), &file(out.path())).unwrap();
 
         let collected = collected.lock().unwrap();
         assert_eq!(collected.rows.len(), streamed.precursors);
@@ -1484,20 +1481,50 @@ mod tests {
         let out = Scratch::new("precious.tsv");
         std::fs::write(out.path(), "EXISTING LIBRARY\n").unwrap();
 
-        let mut opts = stream_options(fasta.path());
-        opts.min_intensity = 5.0;
-        let error = write_library(&LibraryOptions {
-            stream: opts,
-            out: out.path(),
-            config_out: None,
-            before_writing: None,
-        })
-        .unwrap_err();
+        let long = Scratch::holding("long.fasta", &format!(">P1\n{}K\n", "A".repeat(80)));
 
-        assert!(error.to_string().contains("min_intensity"), "{error}");
+        type Change = fn(&mut LibraryRequest<'_>);
+        let refused: [(&Path, Change, &str); 4] = [
+            (
+                fasta.path(),
+                |request| request.prediction.min_intensity = 5.0,
+                "min_intensity",
+            ),
+            (
+                fasta.path(),
+                |request| request.decoys = Decoys::Shuffle { seed: 1 },
+                "shuffled decoys",
+            ),
+            (
+                fasta.path(),
+                |request| request.fasta_mut().2.max_charge = 12,
+                "charge 12 is out of range",
+            ),
+            (
+                long.path(),
+                |request| request.fasta_mut().0.max_length = 100,
+                "peptide length 81 is out of range",
+            ),
+        ];
+        for (fasta, change, reason) in refused {
+            let mut request = fasta_request(fasta);
+            change(&mut request);
+            let error = write_library(&request, &file(out.path())).unwrap_err();
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+            assert_eq!(
+                std::fs::read_to_string(out.path()).unwrap(),
+                "EXISTING LIBRARY\n"
+            );
+        }
+
+        // A length limit past the model's is no fault until the digest holds such a peptide.
+        let mut request = fasta_request(fasta.path());
+        request.fasta_mut().0.max_length = 100;
         assert_eq!(
-            std::fs::read_to_string(out.path()).unwrap(),
-            "EXISTING LIBRARY\n"
+            write_library(&request, &file(out.path()))
+                .unwrap()
+                .precursors,
+            1
         );
     }
 
@@ -1509,13 +1536,14 @@ mod tests {
         let fasta = tiny_fasta();
         let collected = Arc::new(Mutex::new(Collected::default()));
         let variable = vec!["M[UNIMOD:35]".to_string()];
-        let mut opts = stream_options(fasta.path());
-        opts.generate_decoys = true;
-        opts.max_charge = 3;
-        opts.variable_mods = &variable;
-        opts.max_variable_mods = 1;
+        let mut request = fasta_request(fasta.path());
+        request.decoys = Decoys::PseudoReverse;
+        let (_, modifications, precursors) = request.fasta_mut();
+        precursors.max_charge = 3;
+        modifications.variable = &variable;
+        modifications.max_variable = 1;
 
-        stream_library(&opts, CollectingSink(Arc::clone(&collected))).unwrap();
+        stream_library(&request, CollectingSink(Arc::clone(&collected))).unwrap();
 
         let pairs = collected.lock().unwrap().pairs.clone();
         assert_eq!(pairs.len(), 8, "{pairs:?}");
@@ -1546,12 +1574,14 @@ mod tests {
     fn labelled_build(fixed: &[String], variable: &[String], max_variable: usize) -> Vec<String> {
         let fasta = tiny_fasta();
         let collected = Arc::new(Mutex::new(Collected::default()));
-        let mut opts = stream_options(fasta.path());
-        opts.generate_decoys = true;
-        opts.fixed_mods = fixed;
-        opts.variable_mods = variable;
-        opts.max_variable_mods = max_variable;
-        stream_library(&opts, CollectingSink(Arc::clone(&collected))).unwrap();
+        let mut request = fasta_request(fasta.path());
+        request.decoys = Decoys::PseudoReverse;
+        *request.fasta_mut().1 = Modifications {
+            fixed,
+            variable,
+            max_variable,
+        };
+        stream_library(&request, CollectingSink(Arc::clone(&collected))).unwrap();
         let mut rows: Vec<String> = collected
             .lock()
             .unwrap()
@@ -1626,13 +1656,19 @@ mod tests {
 
     /// The fixture the range tests share: one peptide, PEPTIDEMR, oxidized or not, at charges 2
     /// and 3, with decoys. Monoisotopic m/z is about 544 and 552 at charge 2, 363 and 369 at 3.
-    fn ranged_options<'a>(fasta: &'a Path, variable: &'a [String]) -> StreamOptions<'a> {
-        let mut opts = stream_options(fasta);
-        opts.generate_decoys = true;
-        opts.max_charge = 3;
-        opts.variable_mods = variable;
-        opts.max_variable_mods = 1;
-        opts
+    fn ranged_request<'a>(
+        fasta: &'a Path,
+        variable: &'a [String],
+        range: Option<PrecursorMzRange>,
+    ) -> LibraryRequest<'a> {
+        let mut request = fasta_request(fasta);
+        request.decoys = Decoys::PseudoReverse;
+        let (_, modifications, precursors) = request.fasta_mut();
+        precursors.max_charge = 3;
+        precursors.mz_range = range;
+        modifications.variable = variable;
+        modifications.max_variable = 1;
+        request
     }
 
     /// An unset range is today's library. A range wide enough to keep everything walks the
@@ -1644,15 +1680,8 @@ mod tests {
         let variable = vec!["M[UNIMOD:35]".to_string()];
         let write = |range: Option<PrecursorMzRange>, name: &str| {
             let out = Scratch::new(name);
-            let mut opts = ranged_options(fasta.path(), &variable);
-            opts.precursor_mz_range = range;
-            let stats = write_library(&LibraryOptions {
-                stream: opts,
-                out: out.path(),
-                config_out: None,
-                before_writing: None,
-            })
-            .unwrap();
+            let request = ranged_request(fasta.path(), &variable, range);
+            let stats = write_library(&request, &file(out.path())).unwrap();
             (std::fs::read(out.path()).unwrap(), stats)
         };
         let (unset, unset_stats) = write(None, "unset.tsv");
@@ -1671,10 +1700,10 @@ mod tests {
         let fasta = tiny_fasta();
         let variable = vec!["M[UNIMOD:35]".to_string()];
         let collected = Arc::new(Mutex::new(Collected::default()));
-        let mut opts = ranged_options(fasta.path(), &variable);
-        opts.precursor_mz_range = Some(PrecursorMzRange::new(400.0, 1000.0).unwrap());
+        let range = PrecursorMzRange::new(400.0, 1000.0).unwrap();
+        let request = ranged_request(fasta.path(), &variable, Some(range));
 
-        let stats = stream_library(&opts, CollectingSink(Arc::clone(&collected))).unwrap();
+        let stats = stream_library(&request, CollectingSink(Arc::clone(&collected))).unwrap();
 
         let pairs = collected.lock().unwrap().pairs.clone();
         assert_eq!(stats.precursors, 4, "{pairs:?}");
@@ -1699,10 +1728,10 @@ mod tests {
         let fasta = tiny_fasta();
         let variable = vec!["M[UNIMOD:35]".to_string()];
         let collected = Arc::new(Mutex::new(Collected::default()));
-        let mut opts = ranged_options(fasta.path(), &variable);
-        opts.precursor_mz_range = Some(PrecursorMzRange::new(365.0, 1000.0).unwrap());
+        let range = PrecursorMzRange::new(365.0, 1000.0).unwrap();
+        let request = ranged_request(fasta.path(), &variable, Some(range));
 
-        stream_library(&opts, CollectingSink(Arc::clone(&collected))).unwrap();
+        stream_library(&request, CollectingSink(Arc::clone(&collected))).unwrap();
 
         let pairs = collected.lock().unwrap().pairs.clone();
         let charge_3: Vec<_> = pairs.iter().filter(|pair| pair.1 == 3).collect();
@@ -1725,30 +1754,19 @@ mod tests {
         let fasta = tiny_fasta();
         let variable = vec!["M[UNIMOD:35]".to_string()];
         let range = PrecursorMzRange::new(400.0, 1000.0).unwrap();
-        let options = |range: Option<PrecursorMzRange>| StreamOptions {
-            precursor_mz_range: range,
-            ..ranged_options(fasta.path(), &variable)
-        };
+        let request = |range| ranged_request(fasta.path(), &variable, range);
         let out = Scratch::new("ranged.mzspeclib.txt");
         let sidecar = Scratch::new("ranged.config.json");
-        write_library(&LibraryOptions {
-            stream: options(None),
-            out: out.path(),
-            config_out: None,
-            before_writing: None,
-        })
-        .unwrap();
+        write_library(&request(None), &file(out.path())).unwrap();
         // An unfiltered library has no key for the range at all.
         let unfiltered = std::fs::read_to_string(out.path()).unwrap();
         assert!(!unfiltered.contains("precursor_mz_range"));
 
-        write_library(&LibraryOptions {
-            stream: options(Some(range)),
-            out: out.path(),
+        let with_sidecar = LibraryFile {
             config_out: Some(sidecar.path()),
-            before_writing: None,
-        })
-        .unwrap();
+            ..file(out.path())
+        };
+        write_library(&request(Some(range)), &with_sidecar).unwrap();
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(sidecar.path()).unwrap()).unwrap();
         let recorded = &json["digestion"]["precursor_mz_range"];
@@ -1758,10 +1776,10 @@ mod tests {
         assert!(header.contains("digestion.precursor_mz_range.mz_min"));
 
         assert_eq!(
-            crate::check_library(out.path(), None, &options(Some(range))).unwrap(),
+            crate::check_library(out.path(), None, &request(Some(range))).unwrap(),
             crate::LibraryCheck::Same
         );
-        match crate::check_library(out.path(), None, &options(None)).unwrap() {
+        match crate::check_library(out.path(), None, &request(None)).unwrap() {
             crate::LibraryCheck::Different(differences) => assert_eq!(differences.len(), 2),
             other @ (crate::LibraryCheck::Same | crate::LibraryCheck::Unknown) => {
                 panic!("{other:?}")

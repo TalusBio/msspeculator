@@ -10,23 +10,24 @@ pub mod check;
 mod diann;
 pub mod library;
 pub mod mzspeclib;
-pub mod peptide_library;
+mod peptide_library;
 pub mod progress;
 mod proteome;
 pub mod provenance;
+pub mod request;
 
 pub use check::{check_against, check_library, Difference, LibraryCheck};
 pub use library::{
-    stream_library, write_library, LibraryOptions, LibrarySink, LibraryStats, Peak,
-    PrecursorMzRange, SpectrumRow, StreamOptions,
+    stream_library, write_library, LibraryFile, LibrarySink, LibraryStats, Peak, PrecursorMzRange,
+    SpectrumRow,
 };
 pub use msspeculator_core::{
     Artifact, BuiltinModel, ModelSource, MsContext, Prediction, PreparedContext,
 };
-pub use peptide_library::{
-    stream_peptide_library, write_peptide_library, DecoyMethod, GroupMembers, PeptideEntry,
-    PeptideGroup, PeptideLibraryOptions, PeptideStreamOptions,
-};
 pub use progress::{Exactness, Phase, Progress, ProgressFn};
-pub use proteome::{FastaId, ProteinGroup, Residues};
+pub use proteome::{FastaId, ProteinGroup, ProteinNames, Residues};
 pub use provenance::{sidecar_path, LibraryProvenance, Settings};
+pub use request::{
+    DecoyGroup, Decoys, Digestion, GroupMembers, LibraryRequest, Modifications, PeptideEntry,
+    PrecursorRules, PredictionSettings, Source,
+};

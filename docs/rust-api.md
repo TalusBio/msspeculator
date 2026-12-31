@@ -3,7 +3,7 @@
 The workspace exposes two library crates:
 
 - `msspeculator-core` loads artifacts and predicts peptides or batches.
-- `msspeculator-inference` runs the production FASTA-to-library pipeline.
+- `msspeculator-inference` builds libraries from a FASTA or a list of peptides.
 
 The CLI is a thin argument-parsing wrapper around the inference crate. An application can use the
 same bounded queues, length buckets, worker threads, and writers without spawning a process.
@@ -83,7 +83,8 @@ and unreadable artifact versions return errors.
 
 ## Generate a library
 
-Use `msspeculator-inference::write_library` for the complete optimized path. It reads FASTA,
+`msspeculator-inference::write_library` takes a `LibraryRequest`, which says what the library
+contains, and a `LibraryFile`, which says where it goes. With `Source::Fasta` it reads the FASTA,
 digests and enumerates precursors, batches equal-length peptides, runs the bounded producer and
 worker queues, and writes DIA-NN TSV or mzSpecLib output. `LibraryStats` reports counts for
 proteins, peptides, precursors, fragments, and decoy precursors.
@@ -92,59 +93,77 @@ proteins, peptides, precursors, fragments, and decoy precursors.
 use std::path::Path;
 
 use msspeculator_core::{BuiltinModel, ModelSource};
-use msspeculator_inference::{write_library, LibraryOptions, StreamOptions};
+use msspeculator_inference::{
+    write_library, Decoys, Digestion, LibraryFile, LibraryRequest, Modifications, PrecursorRules,
+    PredictionSettings, Source,
+};
 
 fn run() -> anyhow::Result<()> {
-    let fixed_mods = vec!["C[UNIMOD:4]".to_string()];
-    let variable_mods = vec!["M[UNIMOD:35]".to_string()];
-    let stats = write_library(&LibraryOptions {
-        out: Path::new("library.tsv"),
-        config_out: Some(Path::new("library.tsv.config.json")),
-        stream: StreamOptions {
+    let fixed = vec!["C[UNIMOD:4]".to_string()];
+    let variable = vec!["M[UNIMOD:35]".to_string()];
+    let request = LibraryRequest {
+        source: Source::Fasta {
+            path: Path::new("proteome.fasta"),
+            digestion: Digestion {
+                missed_cleavages: 2,
+                min_length: 7,
+                max_length: 40,
+            },
+            modifications: Modifications {
+                fixed: &fixed,
+                variable: &variable,
+                max_variable: 1,
+            },
+            precursors: PrecursorRules {
+                min_charge: 2,
+                max_charge: 4,
+                mz_range: None,
+            },
+        },
+        decoys: Decoys::None,
+        prediction: PredictionSettings {
             model: ModelSource::Builtin(BuiltinModel::SmallV0),
-            fasta: Path::new("proteome.fasta"),
             activation: None,
             ms_context: None,
             chrom_context: None,
             min_intensity: 0.01,
-            missed_cleavages: 2,
-            min_length: 7,
-            max_length: 40,
-            min_charge: 2,
-            max_charge: 4,
-            fixed_mods: &fixed_mods,
-            variable_mods: &variable_mods,
-            max_variable_mods: 1,
             max_fragments: None,
-            generate_decoys: false,
-            precursor_mz_range: None,
-            progress: None,
         },
+        progress: None,
+    };
+    let file = LibraryFile {
+        out: Path::new("library.tsv"),
+        config_out: Some(Path::new("library.tsv.config.json")),
         before_writing: None,
-    })?;
+    };
+    let stats = write_library(&request, &file)?;
     println!("{} precursors", stats.precursors);
     Ok(())
 }
 ```
 
-`LibraryOptions` uses the output suffix to choose the writer. `.mzspeclib.txt` and `.mzspeclib`
-select mzSpecLib text; other suffixes select DIA-NN TSV. Add `.gz` to compress either stream.
-Output order is unspecified because workers finish independently. The writer validates and caps
+The output suffix chooses the writer. `.mzspeclib.txt` and `.mzspeclib` select mzSpecLib text;
+other suffixes select DIA-NN TSV, which only a FASTA build can write. Add `.gz` to compress either stream.
+A FASTA build writes in no
+specified order because workers finish independently. The writer validates and caps
 each precursor before serialization. The generated provenance records the package version and
-source commit, along with the resolved model, input FASTA, and settings.
+source commit, along with the resolved model, source, and settings.
+
+A length or charge outside the model's range is refused before the output is touched. To ask about
+one peptide first, load the model and call `artifact.meta.config.check_precursor(&peptide, charge)`.
 
 ## Check what a library was built from
 
 A search reading a library someone else built can ask whether it matches the settings it is about
 to search with. `check_library` compares the provenance the library carries against the `Settings`
-these options resolve to.
+a `LibraryRequest` resolves to.
 
 ```rust
 use msspeculator_inference::{check_library, LibraryCheck};
 
 // `None` for the sidecar looks beside the library, at `sidecar_path(&library_path)`. Pass a path
 // to name another place to look first; the conventional one is tried either way.
-match check_library(&library_path, None, &stream)? {
+match check_library(&library_path, None, &request)? {
     LibraryCheck::Same => {}
     LibraryCheck::Different(differences) => {
         for difference in differences {
@@ -157,14 +176,14 @@ match check_library(&library_path, None, &stream)? {
 
 Warn and proceed rather than refuse: a mismatch says the library answers a different question,
 not that searching it is invalid. `Unknown` covers every library this cannot read a provenance
-from, including a missing or unreadable one, and it is not a mismatch. The options are not
+from, including a missing or unreadable one, and it is not a mismatch. The request is not
 validated, since a check is read-only and an inverted charge range says nothing about the file
 on disk.
 
 A library is read to the end of its header and no further, so it costs one open whatever its
 size. A DIA-NN TSV has no header, so the sidecar is its only copy. Neither side loads a model.
 
-Resolving the expected side is the whole cost: it hashes the FASTA, which is a full read of it,
+Resolving the expected side is the whole cost: it hashes the source file, which is a full read of it,
 and a file-backed model. A caller that already holds the settings it is about to write should
 call `check_against(&library_path, None, &settings)` and pay for neither. That is what
 `write_library`'s `before_writing` hook is for, and what the command-line interface uses: it
@@ -229,8 +248,7 @@ the sidecar as `seconds_digesting`, `seconds_loading` and `seconds_predicting`.
 ## Receive rows without writing a file
 
 To keep the spectra in your own process instead, implement `LibrarySink` and call
-`stream_library`, which takes `StreamOptions`: `LibraryOptions` minus the two fields that only
-mean something when there is a file.
+`stream_library`, which takes the same `LibraryRequest`.
 
 ```rust,no_run
 use msspeculator_inference::{stream_library, LibraryProvenance, LibrarySink, SpectrumRow};
@@ -243,17 +261,15 @@ impl LibrarySink for Indexer {
     fn header(&mut self, provenance: &LibraryProvenance) -> anyhow::Result<()> {
         // The same provenance a written library carries, so an in-memory index can
         // record what produced it without a sidecar.
-        println!("model {}", provenance.inputs.model);
+        println!("model {}", provenance.settings.inputs.model);
         Ok(())
     }
 
     fn spectrum(&mut self, row: &SpectrumRow<'_>) -> anyhow::Result<()> {
         // `row` borrows from the prediction it came out of; copy anything you keep.
         // `row.proteins` is a list, not a joined string: each `FastaId` displays with the
-        // `DECOY_` prefix already applied when the spectrum is a decoy.
-        for protein in row.proteins.iter() {
-            println!("{protein}");
-        }
+        // `DECOY_` prefix already applied when the spectrum is a generated decoy.
+        row.proteins.each(|protein| println!("{protein}"));
         self.precursors += 1;
         Ok(())
     }
@@ -269,8 +285,8 @@ requires `Send`. `provenance.output` is `None` here: there is no path, no suffix
 and no compression to report.
 
 A peptide from several proteins carries them all. `SpectrumRow.proteins` is a `ProteinGroup`,
-which iterates `FastaId` values borrowed from the digest, so a peptide in ten proteins allocates
-nothing. A `FastaId` is the first whitespace-delimited token of the FASTA description line,
+whose `each` visits `FastaId` values borrowed from the digest, so a peptide in ten proteins
+allocates nothing. In a FASTA build a `FastaId` is the first whitespace-delimited token of the FASTA description line,
 unparsed: for a UniProt FASTA that is `sp|P00001|A_HUMAN`, which is a database, an accession and
 an entry name run together, so it is deliberately not called an accession. Identifiers are
 deduplicated, so a FASTA listing a protein twice under one name contributes one member, and a
@@ -282,7 +298,7 @@ with `;` because its format has one protein column; mzSpecLib writes one
 format's spelling of them: DIA-NN's writer renders `PEPC(UniMod:4)IDER`, mzSpecLib uses the
 ProForma string in `proforma`.
 
-Set `generate_decoys: true` to add pseudo-reversed decoys. Internal residues are reversed while
+Set `decoys: Decoys::PseudoReverse` to add pseudo-reversed decoys to a FASTA build. Internal residues are reversed while
 the first and last residues stay fixed, so `PEPTIDEK` becomes `PEDITPEK`. A decoy is skipped when
 that stripped sequence is already a target; two decoys cannot collide with each other, because
 reversing twice returns the original and the map is therefore injective. DIA-NN rows use `Decoy=1` and a
@@ -298,59 +314,71 @@ target only; IDs are absent when decoys are off.
 
 ## Predict a list of peptides
 
-`stream_peptide_library` predicts peptides the application already holds and hands each spectrum
-to a `LibrarySink`. `write_peptide_library` does the same from a TSV to an mzSpecLib file.
+`Source::Peptides` predicts exactly the peptides the application already holds, and
+`Source::Table` those of a TSV. Both work with either entry point; a file must be mzSpecLib.
 
 ```rust,no_run
 use msspeculator_core::peptide::Peptide;
 use msspeculator_inference::{
-    stream_peptide_library, BuiltinModel, DecoyMethod, GroupMembers, LibrarySink, ModelSource,
-    PeptideEntry, PeptideGroup, PeptideStreamOptions,
+    stream_library, BuiltinModel, DecoyGroup, Decoys, GroupMembers, LibraryRequest, LibrarySink,
+    ModelSource, PeptideEntry, PredictionSettings, Source,
 };
 
-fn run(sink: impl LibrarySink) -> anyhow::Result<()> {
-    let entry = |proforma: &str| -> anyhow::Result<PeptideEntry> {
-        Ok(PeptideEntry {
-            peptide: Peptide::parse(proforma)?,
-            proteins: vec!["P1".to_string()],
-        })
-    };
-    let peptides = vec![
-        PeptideGroup { charge: 2, members: GroupMembers::Target(entry("PEC[UNIMOD:4]TIDEK")?) },
-        PeptideGroup { charge: 3, members: GroupMembers::Decoy(entry("LVNELTEFAK")?) },
+fn run(sink: impl LibrarySink + 'static) -> anyhow::Result<()> {
+    let found = Peptide::parse("PEC[UNIMOD:4]TIDEK")?;
+    let found_proteins = vec!["P1".to_string(), "P2".to_string()];
+    let decoy = Peptide::parse("LVNELTEFAK")?;
+    let peptides = [
+        // Two spectra: this target, and a new decoy PEDITC[UNIMOD:4]EK/2 of DECOY_P1 and DECOY_P2.
+        DecoyGroup {
+            charge: 2,
+            members: GroupMembers::Target(PeptideEntry {
+                peptide: &found,
+                proteins: &found_proteins,
+            }),
+        },
+        // One spectrum: this decoy, of P3 as given. Its target is not added.
+        DecoyGroup {
+            charge: 3,
+            members: GroupMembers::Decoy(PeptideEntry {
+                peptide: &decoy,
+                proteins: &["P3"],
+            }),
+        },
     ];
-    let stats = stream_peptide_library(
-        &PeptideStreamOptions {
+    let request = LibraryRequest {
+        source: Source::Peptides(&peptides),
+        decoys: Decoys::PseudoReverse,
+        prediction: PredictionSettings {
             model: ModelSource::Builtin(BuiltinModel::SmallV0),
+            activation: None,
             ms_context: None,
+            chrom_context: None,
             min_intensity: 0.01,
             max_fragments: None,
-            generate_decoys: true,
-            decoy_method: DecoyMethod::PseudoReverse,
-            decoy_seed: 42,
-            progress: None,
         },
-        peptides,
-        sink,
-    )?;
+        progress: None,
+    };
+    let stats = stream_library(&request, sink)?;
     println!("{} precursors", stats.precursors);
     Ok(())
 }
 ```
 
-A `PeptideGroup` is a target, a target with its decoy, or a decoy alone, at one charge. Groups are
-numbered from 1 in the order given, and that number is `SpectrumRow.decoy_group`.
-`generate_decoys` adds a decoy to each group that holds only a target. A TSV refuses a decoy whose
-group has no target, because there it means a mistyped group ID. `proteins` may be empty when they
-are unknown; a TSV requires them.
+A `DecoyGroup` is a target, a target with its decoy, or a decoy alone, at one charge. Groups are
+numbered from 1 in the order given, and that number is `SpectrumRow.decoy_group`. A TSV refuses a
+decoy whose group has no target, because there it means a mistyped group ID.
 
-A model takes a limited range of peptide lengths and charges. An input outside it is refused before
-the sink is called. To ask first, load the model and call
-`artifact.meta.config.check_precursor(&peptide, charge)`.
+`decoys` adds a decoy to each group that holds only a target. When the reversed peptide is already
+in the list, fewer residues are reversed; a target with no unique reversal gets no decoy.
+`Decoys::Shuffle` tries other orders from its seed instead.
 
-Prediction runs on the calling thread, so this sink may borrow from the caller. The provenance
-records the input as `in_memory_peptides`, identified by a digest of the list.
+`proteins` takes anything that iterates by reference over strings, such as an array, a
+`Vec<String>`, or the application's own table; see `ProteinNames`. The names are only copied into
+the library. The list may be empty, where a TSV requires at least one name.
 
-Use the CLI when its FASTA defaults and file formats are sufficient. Use the inference crate when
+The provenance records the input as `in_memory_peptides`, identified by a digest of the list.
+
+Use the CLI when its defaults and file formats are sufficient. Use the inference crate when
 the application needs the same throughput with its own model source, paths, or surrounding
 workflow. Use core when it owns batching and output itself.

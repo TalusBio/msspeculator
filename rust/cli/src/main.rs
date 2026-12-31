@@ -11,8 +11,9 @@ use serde_json::json;
 mod diagnostics;
 mod progress;
 use msspeculator_inference::{
-    check_against, library, sidecar_path, write_peptide_library, DecoyMethod, LibraryCheck,
-    LibraryProvenance, PeptideLibraryOptions, PeptideStreamOptions, Settings,
+    check_against, library, sidecar_path, write_library, Decoys, Digestion, LibraryCheck,
+    LibraryFile, LibraryProvenance, LibraryRequest, Modifications, PrecursorRules,
+    PredictionSettings, Settings, Source,
 };
 
 #[derive(Parser)]
@@ -188,15 +189,6 @@ struct PredictArgs {
 enum CliDecoyMethod {
     PseudoReverse,
     Shuffle,
-}
-
-impl From<CliDecoyMethod> for DecoyMethod {
-    fn from(value: CliDecoyMethod) -> Self {
-        match value {
-            CliDecoyMethod::PseudoReverse => Self::PseudoReverse,
-            CliDecoyMethod::Shuffle => Self::Shuffle,
-        }
-    }
 }
 
 #[derive(clap::Args)]
@@ -523,85 +515,83 @@ fn run_library(args: LibraryArgs) -> Result<()> {
         report_overwrite(&args.out, config_out.as_deref(), &provenance.settings);
     };
     let model = ModelSource::from_spec(&args.artifact.model)?;
-    let stats = if let Some(peptides) = &args.peptides {
+    let default_fixed = ["C[UNIMOD:4]".to_string()];
+    let default_variable = ["M[UNIMOD:35]".to_string()];
+    let source = if let Some(peptides) = &args.peptides {
         if args.artifact.activation.is_some() || args.context.chrom_context.is_some() {
             bail!(
                 "peptide TSV builds do not support activation or chromatography context overrides"
             );
         }
-        let ms_context = args.context.ms_context();
-        write_peptide_library(&PeptideLibraryOptions {
-            stream: PeptideStreamOptions {
-                model,
-                ms_context: ms_context.as_ref(),
-                min_intensity: args.min_intensity,
-                max_fragments: args.max_fragments,
-                generate_decoys: args.decoys,
-                decoy_method: args
-                    .decoy_method
-                    .unwrap_or(CliDecoyMethod::PseudoReverse)
-                    .into(),
-                decoy_seed: args.decoy_seed.unwrap_or(42),
-                progress: Some(&report),
-            },
-            peptides,
-            out: &args.out,
-            config_out: config_out.as_deref(),
-            before_writing: Some(&overwrite),
-        })?
+        Source::Table(peptides)
     } else {
-        let ms_context = args.context.ms_context();
-        let default_fixed = ["C[UNIMOD:4]".to_string()];
-        let default_variable = ["M[UNIMOD:35]".to_string()];
-        let fixed_mods: &[String] = if args.no_fixed_mods {
-            &[]
-        } else if args.fixed_mod.is_empty() {
-            &default_fixed
-        } else {
-            &args.fixed_mod
-        };
-        let variable_mods: &[String] = if args.variable_mod.is_empty() {
-            &default_variable
-        } else {
-            &args.variable_mod
-        };
-        let precursor_mz_range = match (args.min_precursor_mz, args.max_precursor_mz) {
+        let mz_range = match (args.min_precursor_mz, args.max_precursor_mz) {
             (Some(mz_min), Some(mz_max)) => Some(library::PrecursorMzRange::new(mz_min, mz_max)?),
             (None, None) => None,
             (Some(_), None) | (None, Some(_)) => {
                 unreachable!("clap requires both precursor m/z bounds together")
             }
         };
-        let stream = library::StreamOptions {
-            model,
-            fasta: args
+        Source::Fasta {
+            path: args
                 .fasta
                 .as_deref()
                 .expect("clap requires a sequence source"),
-            activation: args.artifact.activation.as_deref(),
-            ms_context: ms_context.as_ref(),
-            chrom_context: args.context.chrom_context.as_deref(),
-            min_intensity: args.min_intensity,
-            missed_cleavages: args.missed_cleavages,
-            min_length: args.min_length,
-            max_length: args.max_length,
-            min_charge: args.min_charge,
-            max_charge: args.max_charge,
-            precursor_mz_range,
-            fixed_mods,
-            variable_mods,
-            max_variable_mods: args.max_variable_mods,
-            max_fragments: args.max_fragments,
-            generate_decoys: args.decoys,
+            digestion: Digestion {
+                missed_cleavages: args.missed_cleavages,
+                min_length: args.min_length,
+                max_length: args.max_length,
+            },
+            modifications: Modifications {
+                fixed: if args.no_fixed_mods {
+                    &[]
+                } else if args.fixed_mod.is_empty() {
+                    &default_fixed
+                } else {
+                    &args.fixed_mod
+                },
+                variable: if args.variable_mod.is_empty() {
+                    &default_variable
+                } else {
+                    &args.variable_mod
+                },
+                max_variable: args.max_variable_mods,
+            },
+            precursors: PrecursorRules {
+                min_charge: args.min_charge,
+                max_charge: args.max_charge,
+                mz_range,
+            },
+        }
+    };
+    let decoys = match (args.decoys, args.decoy_method) {
+        (false, _) => Decoys::None,
+        (true, None | Some(CliDecoyMethod::PseudoReverse)) => Decoys::PseudoReverse,
+        (true, Some(CliDecoyMethod::Shuffle)) => Decoys::Shuffle {
+            seed: args.decoy_seed.unwrap_or(42),
+        },
+    };
+    let ms_context = args.context.ms_context();
+    let stats = write_library(
+        &LibraryRequest {
+            source,
+            decoys,
+            prediction: PredictionSettings {
+                model,
+                activation: args.artifact.activation.as_deref(),
+                ms_context: ms_context.as_ref(),
+                chrom_context: args.context.chrom_context.as_deref(),
+                min_intensity: args.min_intensity,
+                max_fragments: args.max_fragments,
+            },
             progress: Some(&report),
-        };
-        library::write_library(&library::LibraryOptions {
+        },
+        &LibraryFile {
             out: &args.out,
             config_out: config_out.as_deref(),
-            stream,
             before_writing: Some(&overwrite),
-        })?
-    };
+        },
+    )?;
     // No explicit wipe: `ProgressLine`'s `Drop` restores the terminal on the error path too,
     // which is the path that has it drawn.
     drop(line);

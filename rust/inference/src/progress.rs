@@ -96,7 +96,7 @@ impl Progress {
     }
 }
 
-/// What a caller hands to [`StreamOptions::progress`](crate::library::StreamOptions::progress).
+/// What a caller hands to [`LibraryRequest::progress`](crate::LibraryRequest::progress).
 ///
 /// `Send + Sync` because those bounds can be relaxed later without breaking a caller and cannot be
 /// added later at all. The lifetime is spelled out because a bare trait-object alias would default

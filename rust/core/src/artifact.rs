@@ -55,7 +55,7 @@ impl Config {
     }
 
     /// A fragment needs two residues; the terminal tokens take two of the `max_len` positions.
-    pub(crate) fn check_length(&self, residues: usize) -> Result<()> {
+    pub fn check_length(&self, residues: usize) -> Result<()> {
         let max = self.max_len.saturating_sub(2);
         if !(2..=max).contains(&residues) {
             bail!("peptide length {residues} is out of range; this model takes 2..={max}");
@@ -63,7 +63,7 @@ impl Config {
         Ok(())
     }
 
-    pub(crate) fn check_charge(&self, charge: i64) -> Result<()> {
+    pub fn check_charge(&self, charge: i64) -> Result<()> {
         let max = self.max_charge;
         if charge < 1 || charge as usize > max {
             bail!("charge {charge} is out of range; this model takes 1..={max}");

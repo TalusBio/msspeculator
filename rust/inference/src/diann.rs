@@ -64,13 +64,13 @@ struct SemicolonJoined<'a>(ProteinGroup<'a>);
 
 impl std::fmt::Display for SemicolonJoined<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (i, protein) in self.0.iter().enumerate() {
-            if i > 0 {
-                f.write_str(";")?;
-            }
-            write!(f, "{protein}")?;
-        }
-        Ok(())
+        let mut separator = "";
+        let mut written = Ok(());
+        self.0.each(|protein| {
+            written = written.and_then(|()| write!(f, "{separator}{protein}"));
+            separator = ";";
+        });
+        written
     }
 }
 
