@@ -30,7 +30,7 @@ use crate::request::{
 
 /// What a user chose, on a command line or in a configuration file. `None` was not chosen.
 ///
-/// The text of each field is its `--help`, where [`Self::show_default`] adds the default.
+/// The text of each field is its `--help`, where `show_default` adds the default.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(feature = "clap", derive(clap::Args))]
@@ -233,7 +233,7 @@ impl LibrarySettings {
     }
 
     /// What applies when nobody chooses. No limit on the fragments, nor on the precursor m/z.
-    pub fn defaults() -> Self {
+    fn defaults() -> Self {
         Self {
             model: Some("builtin:small-v0".into()),
             missed_cleavages: Some(2),
@@ -255,7 +255,7 @@ impl LibrarySettings {
     }
 
     /// Add its default to the help of `arg`: from `self`, what the program wants different, or
-    /// from [`Self::defaults`]. For `#[command(mut_args(...))]` on the program's arguments.
+    /// from this crate. For `#[command(mut_args(...))]` on the program's arguments.
     #[cfg(feature = "clap")]
     pub fn show_default(self, arg: clap::Arg) -> clap::Arg {
         use clap::builder::StyledStr;
