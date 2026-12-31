@@ -40,7 +40,7 @@ enum Style {
 /// Restoring the terminal is the type's job, not the caller's.
 ///
 /// `write_library` returns early on any failure, so an explicit call at the end of the happy path
-/// leaves the live line on screen exactly when something has gone wrong — and anyhow then appends
+/// leaves the live line on screen exactly when something has gone wrong — and `main` then appends
 /// `Error: ...` to the end of a half-drawn progress bar.
 impl Drop for ProgressLine {
     fn drop(&mut self) {

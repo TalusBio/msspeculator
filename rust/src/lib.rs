@@ -20,8 +20,14 @@ use msspeculator_core::peptide::{ModSpec, Peptide as CorePeptide, Site};
 use msspeculator_core::split as speclib_split;
 use msspeculator_core::{bucket, irt, proforma, speclib, tokenize, unimod, Artifact};
 
-fn to_pyerr(e: impl Into<anyhow::Error>) -> PyErr {
-    pyo3::exceptions::PyValueError::new_err(format!("{:#}", e.into()))
+fn to_pyerr(error: impl std::error::Error) -> PyErr {
+    let mut message = error.to_string();
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        message += &format!(": {error}");
+        cause = error.source();
+    }
+    pyo3::exceptions::PyValueError::new_err(message)
 }
 
 /// Python-side `site` is `int | "n" | "c"`.

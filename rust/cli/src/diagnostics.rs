@@ -1,18 +1,31 @@
 //! Dependency-free model diagnostics emitted by the Rust inference CLI.
 
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
 use msspeculator_core::irt::{summarize, IrtSummary};
 use msspeculator_core::peptide::Peptide;
 use msspeculator_core::similarity::spectral_angle;
 use msspeculator_core::speclib::fragment_cell;
-use msspeculator_core::{chem, predict, Artifact, MsContext};
+use msspeculator_core::{chem, predict, Artifact, MsContext, PredictError};
 
 const IRT_STANDARDS_TSV: &str = include_str!("../../../data/reference_peptides/biognosys_irt.tsv");
 const REFERENCE_SPECTRA_TSV: &str =
     include_str!("../../../data/reference_peptides/diagnostic_spectra.tsv");
+
+/// Why the files in this crate parse.
+const VENDORED: &str = "the vendored reference tables are well formed";
+
+#[derive(Debug, thiserror::Error)]
+pub enum DoctorError {
+    #[error(transparent)]
+    Predict(#[from] PredictError),
+    #[error("write model-doctor output {}", path.display())]
+    Write {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
 
 /// One vendored experimental spectrum, and how well the model reproduced it.
 #[derive(Debug)]
@@ -27,45 +40,30 @@ pub struct SpectrumScore {
 ///
 /// Goes through [`fragment_cell`], the same mapping the preparation ETL used to fill the grid, so
 /// the observed and predicted spectra cannot end up indexed against different conventions.
-fn annotation_cell(annotation: &str, length: usize) -> Result<(u16, u8)> {
+fn annotation_cell(annotation: &str, length: usize) -> (u16, u8) {
     let (head, charge) = match annotation.split_once('^') {
-        Some((head, z)) => (
-            head,
-            z.parse::<u8>()
-                .with_context(|| format!("fragment charge in {annotation:?}"))?,
-        ),
+        Some((head, z)) => (head, z.parse::<u8>().expect(VENDORED)),
         None => (annotation, 1u8),
     };
-    let kind = head
-        .chars()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("empty fragment annotation"))?;
-    let ordinal: usize = head[kind.len_utf8()..]
-        .parse()
-        .with_context(|| format!("fragment ordinal in {annotation:?}"))?;
+    let kind = head.chars().next().expect(VENDORED);
+    let ordinal: usize = head[kind.len_utf8()..].parse().expect(VENDORED);
     fragment_cell(kind, ordinal, charge, length)
-        .ok_or_else(|| anyhow::anyhow!("{annotation:?} is not a fragment of a {length}-mer"))
+        .unwrap_or_else(|| panic!("{annotation:?} is not a fragment of a {length}-mer"))
 }
 
 /// Lay a `;`-separated annotation/intensity pair out on the dense fragment grid.
-fn dense_observed(annotations: &str, intensities: &str, length: usize) -> Result<Vec<f32>> {
+fn dense_observed(annotations: &str, intensities: &str, length: usize) -> Vec<f32> {
     let columns = chem::ION_TYPES.len();
     let mut grid = vec![0.0f32; (length - 1) * columns];
     let mut values = intensities.split(';');
     for annotation in annotations.split(';') {
-        let intensity: f32 = values
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("fewer intensities than annotations"))?
-            .parse()
-            .with_context(|| format!("intensity for {annotation:?}"))?;
-        let (site, ion) = annotation_cell(annotation, length)?;
+        let intensity = values.next().expect("one intensity per annotation");
+        let intensity: f32 = intensity.parse().expect(VENDORED);
+        let (site, ion) = annotation_cell(annotation, length);
         grid[site as usize * columns + ion as usize] = intensity;
     }
-    anyhow::ensure!(
-        values.next().is_none(),
-        "more intensities than annotations in the reference panel"
-    );
-    Ok(grid)
+    assert!(values.next().is_none(), "one intensity per annotation");
+    grid
 }
 
 /// Score the model against every vendored reference spectrum.
@@ -73,44 +71,31 @@ fn dense_observed(annotations: &str, intensities: &str, length: usize) -> Result
 /// Each is predicted under the acquisition context the spectrum was actually recorded with. A
 /// context-free prediction compared against a spectrum from a real instrument would report the
 /// missing context as a bad model.
-fn score_reference_spectra(artifact: &Artifact) -> Result<Vec<SpectrumScore>> {
+fn score_reference_spectra(artifact: &Artifact) -> Result<Vec<SpectrumScore>, PredictError> {
     let mut header = REFERENCE_SPECTRA_TSV.lines();
-    let columns: Vec<&str> = header
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("empty reference spectra table"))?
-        .split('\t')
-        .collect();
-    let index = |name: &str| -> Result<usize> {
-        columns
-            .iter()
-            .position(|column| *column == name)
-            .ok_or_else(|| anyhow::anyhow!("reference spectra table has no {name:?} column"))
+    let columns: Vec<&str> = header.next().expect(VENDORED).split('\t').collect();
+    let index = |name: &str| {
+        let mut names = columns.iter();
+        names.position(|column| *column == name).expect(VENDORED)
     };
-    let (i_dataset, i_proforma, i_charge) =
-        (index("dataset")?, index("proforma")?, index("charge")?);
-    let (i_instrument, i_detector) = (index("instrument")?, index("detector")?);
-    let (i_fragmentation, i_energy) = (index("fragmentation")?, index("energy")?);
-    let (i_annotations, i_intensity) = (index("annotations")?, index("relative_intensity")?);
+    let (i_dataset, i_proforma, i_charge) = (index("dataset"), index("proforma"), index("charge"));
+    let (i_instrument, i_detector) = (index("instrument"), index("detector"));
+    let (i_fragmentation, i_energy) = (index("fragmentation"), index("energy"));
+    let (i_annotations, i_intensity) = (index("annotations"), index("relative_intensity"));
 
     let mut scores = Vec::new();
-    for (row, line) in header.enumerate() {
+    for line in header {
         let f: Vec<&str> = line.split('\t').collect();
         let proforma = f[i_proforma];
-        let charge: i64 = f[i_charge]
-            .parse()
-            .with_context(|| format!("charge on reference row {}", row + 2))?;
-        let length = Peptide::parse(proforma)?.sequence.len();
-        let observed = dense_observed(f[i_annotations], f[i_intensity], length)?;
+        let charge: i64 = f[i_charge].parse().expect(VENDORED);
+        let length = Peptide::parse(proforma).expect(VENDORED).sequence.len();
+        let observed = dense_observed(f[i_annotations], f[i_intensity], length);
 
         let context = MsContext::Factors {
             instrument: f[i_instrument].to_string(),
             detector: f[i_detector].to_string(),
             fragmentation: f[i_fragmentation].to_string(),
-            energy: Some(
-                f[i_energy]
-                    .parse()
-                    .with_context(|| format!("energy on reference row {}", row + 2))?,
-            ),
+            energy: Some(f[i_energy].parse().expect(VENDORED)),
         };
         // No intensity floor: the comparison wants the whole grid, and a floor would silently
         // treat a fragment the model got wrong as a fragment it never predicted.
@@ -122,7 +107,7 @@ fn score_reference_spectra(artifact: &Artifact) -> Result<Vec<SpectrumScore>> {
             let kind = prediction.fragments.ion[i]
                 .chars()
                 .next()
-                .ok_or_else(|| anyhow::anyhow!("prediction returned an unnamed ion"))?;
+                .expect("a predicted ion has a name");
             if let Some((site, ion)) = fragment_cell(
                 kind,
                 prediction.fragments.ord[i] as usize,
@@ -141,10 +126,7 @@ fn score_reference_spectra(artifact: &Artifact) -> Result<Vec<SpectrumScore>> {
             spectral_angle: spectral_angle(predicted.iter().copied(), observed.iter().copied()),
         });
     }
-    anyhow::ensure!(
-        !scores.is_empty(),
-        "the vendored reference panel carries no spectra"
-    );
+    assert!(!scores.is_empty(), "the vendored panel has spectra");
     Ok(scores)
 }
 
@@ -155,23 +137,18 @@ struct IrtStandard<'a> {
     irt: f64,
 }
 
-fn irt_standards() -> Result<Vec<IrtStandard<'static>>> {
+fn irt_standards() -> Vec<IrtStandard<'static>> {
     IRT_STANDARDS_TSV
         .lines()
         .skip(1)
-        .enumerate()
-        .map(|(index, line)| {
+        .map(|line| {
             let fields: Vec<&str> = line.split('\t').collect();
-            anyhow::ensure!(fields.len() == 5, "bad vendored iRT row {}", index + 2);
-            Ok(IrtStandard {
+            assert_eq!(fields.len(), 5, "{VENDORED}: {line:?}");
+            IrtStandard {
                 peptide: fields[1],
-                charge: fields[2]
-                    .parse()
-                    .with_context(|| format!("bad iRT charge on row {}", index + 2))?,
-                irt: fields[4]
-                    .parse()
-                    .with_context(|| format!("bad iRT value on row {}", index + 2))?,
-            })
+                charge: fields[2].parse().expect(VENDORED),
+                irt: fields[4].parse().expect(VENDORED),
+            }
         })
         .collect()
 }
@@ -248,7 +225,7 @@ fn render_svg(
     observed: &[f64],
     predicted: &[f64],
     summary: &IrtSummary,
-) -> Result<String> {
+) -> Result<String, fmt::Error> {
     const WIDTH: f64 = 820.0;
     const HEIGHT: f64 = 760.0;
     const LEFT: f64 = 82.0;
@@ -356,7 +333,10 @@ fn render_svg(
     Ok(svg)
 }
 
-fn render_predictions(standards: &[IrtStandard<'_>], predicted: &[f64]) -> Result<String> {
+fn render_predictions(
+    standards: &[IrtStandard<'_>],
+    predicted: &[f64],
+) -> Result<String, fmt::Error> {
     let mut output = String::from(
         "proforma_sequence\tprecursor_charge\treference_irt\tpredicted_irt\tresidual\n",
     );
@@ -374,7 +354,11 @@ fn render_predictions(standards: &[IrtStandard<'_>], predicted: &[f64]) -> Resul
     Ok(output)
 }
 
-fn render_report(plot: &str, summary: &IrtSummary, spectra: &[SpectrumScore]) -> Result<String> {
+fn render_report(
+    plot: &str,
+    summary: &IrtSummary,
+    spectra: &[SpectrumScore],
+) -> Result<String, fmt::Error> {
     let mut output = plot.to_string();
     writeln!(output)?;
     writeln!(
@@ -405,8 +389,8 @@ fn render_report(plot: &str, summary: &IrtSummary, spectra: &[SpectrumScore]) ->
     Ok(output)
 }
 
-pub fn run_doctor(artifact: &Artifact, output_dir: &Path) -> Result<DoctorReport> {
-    let standards = irt_standards()?;
+pub fn run_doctor(artifact: &Artifact, output_dir: &Path) -> Result<DoctorReport, DoctorError> {
+    let standards = irt_standards();
     let observed: Vec<f64> = standards.iter().map(|standard| standard.irt).collect();
     let predicted: Vec<f64> = standards
         .iter()
@@ -414,30 +398,31 @@ pub fn run_doctor(artifact: &Artifact, output_dir: &Path) -> Result<DoctorReport
             predict(artifact, standard.peptide, standard.charge, None, None, 0.0)
                 .map(|prediction| f64::from(prediction.rt))
         })
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<_, PredictError>>()?;
     let summary = summarize(&observed, &predicted);
     let spectra = score_reference_spectra(artifact)?;
     let terminal_plot = render_terminal(&observed, &predicted);
     let svg_path = output_dir.join("irt-scatter.svg");
     let report_path = output_dir.join("report.txt");
     let predictions_path = output_dir.join("irt-predictions.tsv");
-    std::fs::create_dir_all(output_dir)
-        .with_context(|| format!("create model-doctor directory {}", output_dir.display()))?;
-    std::fs::write(
-        &svg_path,
-        render_svg(&standards, &observed, &predicted, &summary)?,
-    )
-    .with_context(|| format!("write iRT scatter {}", svg_path.display()))?;
-    std::fs::write(
-        &report_path,
-        render_report(&terminal_plot, &summary, &spectra)?,
-    )
-    .with_context(|| format!("write doctor report {}", report_path.display()))?;
-    std::fs::write(
-        &predictions_path,
-        render_predictions(&standards, &predicted)?,
-    )
-    .with_context(|| format!("write iRT predictions {}", predictions_path.display()))?;
+    let svg = render_svg(&standards, &observed, &predicted, &summary);
+    let report = render_report(&terminal_plot, &summary, &spectra);
+    let table = render_predictions(&standards, &predicted);
+    let written = |path: &Path, result: std::io::Result<()>| {
+        result.map_err(|source| DoctorError::Write {
+            path: path.to_path_buf(),
+            source,
+        })
+    };
+    written(output_dir, std::fs::create_dir_all(output_dir))?;
+    for (path, text) in [
+        (&svg_path, svg),
+        (&report_path, report),
+        (&predictions_path, table),
+    ] {
+        let text = text.expect("writing to String cannot fail");
+        written(path, std::fs::write(path, text))?;
+    }
     Ok(DoctorReport {
         summary,
         spectra,
@@ -454,7 +439,7 @@ mod tests {
 
     #[test]
     fn canonical_panel_is_ordered_and_complete() {
-        let standards = irt_standards().unwrap();
+        let standards = irt_standards();
         assert_eq!(standards.len(), 11);
         assert_eq!(standards[0].peptide, "LGGNEQVTR");
         assert_eq!(standards[0].irt, -24.916114);
@@ -475,7 +460,7 @@ mod tests {
         let observed = [0.0, 1.0];
         let predicted = [0.1, 0.9];
         let summary = summarize(&observed, &predicted);
-        let standards = irt_standards().unwrap();
+        let standards = irt_standards();
         let svg = render_svg(&standards[..2], &observed, &predicted, &summary).unwrap();
         assert!(svg.starts_with("<svg"));
         assert_eq!(svg.matches("<circle").count(), 2);
@@ -512,7 +497,7 @@ mod tests {
         for line in lines {
             let f: Vec<&str> = line.split('\t').collect();
             let length = Peptide::parse(f[proforma]).unwrap().sequence.len();
-            let grid = dense_observed(f[annotations], f[intensity], length).unwrap();
+            let grid = dense_observed(f[annotations], f[intensity], length);
             assert_eq!(grid.len(), (length - 1) * chem::ION_TYPES.len());
             // Intensities are relative to the base peak, so one cell has to be exactly 1.
             assert!(grid.iter().any(|value| (value - 1.0).abs() < 1e-6));

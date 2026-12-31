@@ -1,15 +1,17 @@
 //! msspeculator Rust inference CLI: FASTA libraries, peptide prediction, and model diagnostics.
 
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::str::FromStr;
 
-use anyhow::Result;
 use clap::{Parser, Subcommand};
 use msspeculator_core::{builtin, fit, predict, speclib, MsContext, Prediction};
 use serde_json::json;
 
 mod diagnostics;
+mod error;
 mod progress;
+use error::{CliError, Report};
 use msspeculator_inference::{
     check_against, library, sidecar_path, write_library, LibraryCheck, LibraryFile,
     LibraryProvenance, LibraryRequest, LibrarySettings, PredictionOptions, PredictionSettings,
@@ -287,7 +289,7 @@ struct FitContextArgs {
     out: Option<PathBuf>,
 }
 
-fn run_fit_context(args: FitContextArgs) -> Result<()> {
+fn run_fit_context(args: FitContextArgs) -> Result<(), CliError> {
     let mut artifact = builtin::load_model(&args.artifact.model)?.artifact;
     library::apply_activation_override(&mut artifact, args.artifact.activation.as_deref())?;
 
@@ -309,11 +311,9 @@ fn run_fit_context(args: FitContextArgs) -> Result<()> {
     };
     let (precursors, stats) = speclib::read_speclib(&args.library, &spec)?;
     if !stats.unmapped_masses.is_empty() {
-        anyhow::bail!(
-            "library contains mass shifts no --add-unimod explains: {}. Declare each one, with \
-             its spelled mass if the file rounds it.",
-            stats.unmapped_masses.join(", ")
-        );
+        return Err(CliError::UnmappedMasses {
+            masses: stats.unmapped_masses,
+        });
     }
 
     let config = fit::FitConfig {
@@ -329,7 +329,7 @@ fn run_fit_context(args: FitContextArgs) -> Result<()> {
     }
     println!(
         "{}",
-        serde_json::to_string(&serde_json::json!({
+        serde_json::json!({
             "library": args.library.display().to_string(),
             "stats": {
                 "rows": stats.rows,
@@ -354,7 +354,7 @@ fn run_fit_context(args: FitContextArgs) -> Result<()> {
             "objective": report.objective,
             "held_out": report.held_out,
             "saved": saved,
-        }))?
+        })
     );
     Ok(())
 }
@@ -385,7 +385,7 @@ fn to_json(
     })
 }
 
-fn run_predict(args: PredictArgs) -> Result<()> {
+fn run_predict(args: PredictArgs) -> Result<(), CliError> {
     let mut artifact = builtin::load_model(&args.artifact.model)?.artifact;
     library::apply_activation_override(&mut artifact, args.artifact.activation.as_deref())?;
     let ms_context = args.context.ms_context();
@@ -400,11 +400,11 @@ fn run_predict(args: PredictArgs) -> Result<()> {
     let raw_ms_context = args.context.ms_context.as_ref().map(|context| &context.raw);
     println!(
         "{}",
-        serde_json::to_string(&to_json(
+        to_json(
             &prediction,
             raw_ms_context,
             args.context.chrom_context.as_ref(),
-        ))?
+        )
     );
     Ok(())
 }
@@ -453,7 +453,11 @@ fn report_overwrite(path: &Path, sidecar: Option<&Path>, expected: &Settings) {
     }
 }
 
-fn run_library(source: Source<'_>, prediction: &ResolvedPrediction, args: &RunArgs) -> Result<()> {
+fn run_library(
+    source: Source<'_>,
+    prediction: &ResolvedPrediction,
+    args: &RunArgs,
+) -> Result<(), CliError> {
     let config_out = args.sidecar_path();
     let line = progress::ProgressLine::for_stderr(!args.no_progress);
     let report = |progress| line.update(progress);
@@ -506,7 +510,7 @@ fn run_library(source: Source<'_>, prediction: &ResolvedPrediction, args: &RunAr
     Ok(())
 }
 
-fn run_doctor(args: DoctorArgs) -> Result<()> {
+fn run_doctor(args: DoctorArgs) -> Result<(), CliError> {
     let mut artifact = builtin::load_model(&args.artifact.model)?.artifact;
     library::apply_activation_override(&mut artifact, args.artifact.activation.as_deref())?;
     let report = diagnostics::run_doctor(&artifact, &args.out)?;
@@ -538,8 +542,18 @@ fn run_doctor(args: DoctorArgs) -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
-    match Cli::parse().command {
+fn main() -> ExitCode {
+    match run(Cli::parse().command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {}", Report(&error));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(command: Command) -> Result<(), CliError> {
+    match command {
         Command::Predict(args) => run_predict(args),
         Command::Library(LibraryCommand::Fasta(args)) => {
             let LibrarySettings { digest, prediction } = args.settings;
