@@ -29,8 +29,9 @@ pub const FORMAT_VERSION: u32 = 3;
 /// Why some bytes are not an artifact this build reads.
 #[derive(Debug, thiserror::Error)]
 pub enum ArtifactFormatError {
-    #[error("reading the safetensors container")]
-    Container(#[from] SafeTensorError),
+    /// Its text has its own causes in it, so it is the end of the chain.
+    #[error("reading the safetensors container: {0}")]
+    Container(SafeTensorError),
     #[error("artifact has no __metadata__")]
     NoMetadata,
     #[error("__metadata__ missing 'msspeculator' key")]
@@ -64,11 +65,12 @@ pub enum ArtifactError {
     },
 }
 
+/// The text of `error` has its own causes in it, so it is the end of the chain.
 #[derive(Debug, thiserror::Error)]
-#[error("writing {}", path.display())]
+#[error("writing {}: {error}", path.display())]
 pub struct ArtifactWriteError {
     pub path: PathBuf,
-    pub source: SafeTensorError,
+    pub error: SafeTensorError,
 }
 
 /// A tensor the model needs is not there, or not of the shape it is used with.
@@ -88,14 +90,8 @@ pub enum TensorError {
         width: usize,
         expected: usize,
     },
-}
-
-/// The artifact's table of acquisition setups does not hold contexts of this width.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("setup table is {table:?}, which cannot hold a {context}-d context")]
-pub struct SetMsContextError {
-    pub table: Vec<usize>,
-    pub context: usize,
+    #[error("tensor {tensor} is {shape:?}, which is too large to address")]
+    TooLarge { tensor: String, shape: Vec<usize> },
 }
 
 /// A length or charge outside what the model takes.
@@ -264,7 +260,8 @@ impl Artifact {
     /// Read an artifact already in memory, which is how a bundled one arrives: `include_bytes!`
     /// hands over a `&'static [u8]` that was never a file on the machine doing the reading.
     pub fn from_bytes(buf: &[u8]) -> Result<Self, ArtifactFormatError> {
-        let (_, header) = SafeTensors::read_metadata(buf)?;
+        let (_, header) =
+            SafeTensors::read_metadata(buf).map_err(ArtifactFormatError::Container)?;
         let map = header
             .metadata()
             .as_ref()
@@ -286,7 +283,7 @@ impl Artifact {
             });
         }
 
-        let st = SafeTensors::deserialize(buf)?;
+        let st = SafeTensors::deserialize(buf).map_err(ArtifactFormatError::Container)?;
         let mut tensors = HashMap::new();
         for name in st.names() {
             let view = st.tensor(name).expect("the container lists this name");
@@ -314,10 +311,10 @@ impl Artifact {
             .collect();
         let info = HashMap::from([("msspeculator".to_string(), self.raw_meta.to_string())]);
         let path = path.as_ref();
-        safetensors::serialize_to_file(views, Some(info), path).map_err(|source| {
+        safetensors::serialize_to_file(views, Some(info), path).map_err(|error| {
             ArtifactWriteError {
                 path: path.to_path_buf(),
-                source,
+                error,
             }
         })
     }
@@ -327,19 +324,17 @@ impl Artifact {
     /// A name already present is overwritten in place, so re-fitting a setup cannot leave the
     /// artifact holding two rows under one name. A new name appends, so a row already fitted
     /// keeps both its index and its weights.
-    pub fn set_ms_context(
-        &mut self,
-        name: &str,
-        context: &[f32],
-    ) -> Result<i64, SetMsContextError> {
+    pub fn set_ms_context(&mut self, name: &str, context: &[f32]) -> Result<i64, TensorError> {
         let mut index = self.meta.ms_context_index.clone().unwrap_or_default();
         // Row 0 is the unnamed setup and must stay zero: it is what an unnamed source gets, and
         // the Python encoder pins it with `padding_idx=0`.
-        let rows = match self.tensors.get("enc.setup_emb.weight") {
-            Some((shape, _)) if shape.len() != 2 || shape[1] != context.len() => {
-                return Err(SetMsContextError {
-                    table: shape.clone(),
-                    context: context.len(),
+        let rows = match self.tensors.get(SETUP_TABLE) {
+            Some((shape, _)) if shape.len() != 2 => return Err(rank_error(SETUP_TABLE, shape, 2)),
+            Some((shape, _)) if shape[1] != context.len() => {
+                return Err(TensorError::Width {
+                    tensor: SETUP_TABLE.to_string(),
+                    width: shape[1],
+                    expected: context.len(),
                 })
             }
             Some((shape, _)) => shape[0],
@@ -351,7 +346,7 @@ impl Artifact {
         };
         let (shape, data) = self
             .tensors
-            .entry("enc.setup_emb.weight".to_string())
+            .entry(SETUP_TABLE.to_string())
             .or_insert_with(|| (vec![1, context.len()], vec![0.0; context.len()]));
         if row >= shape[0] {
             data.resize((row + 1) * context.len(), 0.0);
@@ -389,9 +384,16 @@ impl Artifact {
             return Err(rank_error(name, shape, 2));
         }
         let view = ndarray::ArrayView2::from_shape((shape[0], shape[1]), data.as_slice());
-        Ok(view.expect("a tensor holds the values its shape names"))
+        // An empty tensor can name a side of any length.
+        view.map_err(|_| TensorError::TooLarge {
+            tensor: name.to_string(),
+            shape: shape.clone(),
+        })
     }
 }
+
+/// One row per named acquisition setup.
+const SETUP_TABLE: &str = "enc.setup_emb.weight";
 
 fn rank_error(name: &str, shape: &[usize], expected: usize) -> TensorError {
     TensorError::Rank {
@@ -473,10 +475,20 @@ mod tests {
         let path = minimal("wrong-width");
         let mut art = Artifact::load(&path).unwrap();
         art.set_ms_context("heron", &[1.0, 1.0, 1.0]).unwrap();
-        let refused = SetMsContextError {
-            table: vec![2, 3],
-            context: 2,
+        let refused = TensorError::Width {
+            tensor: SETUP_TABLE.to_string(),
+            width: 3,
+            expected: 2,
         };
         assert_eq!(art.set_ms_context("cyspat", &[1.0, 1.0]), Err(refused));
+    }
+
+    /// The container format accepts it, since it holds no bytes.
+    #[test]
+    fn an_empty_tensor_too_large_to_address_is_refused() {
+        let mut art = Artifact::load(minimal("too-large")).unwrap();
+        let empty = (vec![0, usize::MAX], Vec::new());
+        art.tensors.insert("w".to_string(), empty);
+        assert!(matches!(art.get2("w"), Err(TensorError::TooLarge { .. })));
     }
 }

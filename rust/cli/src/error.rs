@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fmt;
 
-use msspeculator_core::artifact::{ArtifactWriteError, SetMsContextError};
+use msspeculator_core::artifact::{ArtifactWriteError, TensorError};
 use msspeculator_core::builtin::ModelLoadError;
 use msspeculator_core::fit::FitError;
 use msspeculator_core::speclib::SpeclibError;
@@ -37,7 +37,7 @@ pub enum CliError {
     #[error(transparent)]
     Fit(#[from] FitError),
     #[error(transparent)]
-    SetContext(#[from] SetMsContextError),
+    SetContext(#[from] TensorError),
     #[error(transparent)]
     Save(#[from] ArtifactWriteError),
 }
