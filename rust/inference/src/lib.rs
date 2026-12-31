@@ -33,6 +33,4 @@ pub use request::{
     DecoyGroup, Decoys, Digestion, GroupMembers, LibraryRequest, Modifications, PeptideEntry,
     PrecursorRules, PredictionSettings, Source,
 };
-#[cfg(feature = "clap")]
-pub use settings::LibraryFlags;
-pub use settings::{DecoyMethod, LibrarySettings, ResolvedSettings};
+pub use settings::{DecoyMethod, LibraryFlags, LibrarySettings, ResolvedSettings};

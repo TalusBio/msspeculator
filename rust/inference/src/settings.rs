@@ -15,9 +15,7 @@
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 
-use std::path::Path;
-#[cfg(feature = "clap")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 use msspeculator_core::ModelSource;
@@ -31,57 +29,35 @@ use crate::request::{
 /// What a user chose, on a command line or in a configuration file. `None` was not chosen.
 ///
 /// The text of each field is its `--help`, where `show_default` adds the default.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, clap::Args)]
 #[serde(default, deny_unknown_fields)]
-#[cfg_attr(feature = "clap", derive(clap::Args))]
 pub struct LibrarySettings {
     /// The model: a path to a .safetensors artifact, or `builtin:NAME` for one compiled in.
-    #[cfg_attr(feature = "clap", arg(long))]
+    #[arg(long)]
     pub model: Option<String>,
     /// Missed cleavages a peptide may have.
-    #[cfg_attr(
-        feature = "clap",
-        arg(long, value_name = "N", conflicts_with = "peptides")
-    )]
+    #[arg(long, value_name = "N", conflicts_with = "peptides")]
     pub missed_cleavages: Option<usize>,
     /// Shortest peptide to digest.
-    #[cfg_attr(
-        feature = "clap",
-        arg(long, value_name = "N", conflicts_with = "peptides")
-    )]
+    #[arg(long, value_name = "N", conflicts_with = "peptides")]
     pub min_length: Option<usize>,
     /// Longest peptide to digest.
-    #[cfg_attr(
-        feature = "clap",
-        arg(long, value_name = "N", conflicts_with = "peptides")
-    )]
+    #[arg(long, value_name = "N", conflicts_with = "peptides")]
     pub max_length: Option<usize>,
     /// Lowest precursor charge.
-    #[cfg_attr(
-        feature = "clap",
-        arg(long, value_name = "Z", conflicts_with = "peptides")
-    )]
+    #[arg(long, value_name = "Z", conflicts_with = "peptides")]
     pub min_charge: Option<i64>,
     /// Highest precursor charge.
-    #[cfg_attr(
-        feature = "clap",
-        arg(long, value_name = "Z", conflicts_with = "peptides")
-    )]
+    #[arg(long, value_name = "Z", conflicts_with = "peptides")]
     pub max_charge: Option<i64>,
     /// Keep only precursors whose monoisotopic m/z is at least this (inclusive), so precursors
     /// outside the acquisition's range are never predicted. Requires `--max-precursor-mz`. FASTA
     /// input only.
-    #[cfg_attr(
-        feature = "clap",
-        arg(long, value_name = "MZ", conflicts_with = "peptides")
-    )]
+    #[arg(long, value_name = "MZ", conflicts_with = "peptides")]
     pub min_precursor_mz: Option<f64>,
     /// Keep only precursors whose monoisotopic m/z is at most this (inclusive). Requires
     /// `--min-precursor-mz`. FASTA input only.
-    #[cfg_attr(
-        feature = "clap",
-        arg(long, value_name = "MZ", conflicts_with = "peptides")
-    )]
+    #[arg(long, value_name = "MZ", conflicts_with = "peptides")]
     pub max_precursor_mz: Option<f64>,
     /// Fixed modification rule, `C[UNIMOD:4]`, or global isotope label, `<15N>`. Repeatable.
     ///
@@ -89,12 +65,8 @@ pub struct LibrarySettings {
     /// N-terminus or `-[MOD]` for the C-terminus; MOD is `UNIMOD:N`, `Formula:...` or a signed
     /// mass delta. A global label rule has no target and labels every peptide: `<13C>`, `<15N>`,
     /// `<18O>`, `<D>`, or several together (`<13C><15N>`). Giving any `--fixed-mod` replaces
-    /// the default, so keep it with `--fixed-mod 'C[UNIMOD:4]'
-    /// --fixed-mod '<15N>'`.
-    #[cfg_attr(
-        feature = "clap",
-        arg(long = "fixed-mod", value_name = "RULE", conflicts_with = "peptides")
-    )]
+    /// the default, so keep it with `--fixed-mod 'C[UNIMOD:4]' --fixed-mod '<15N>'`.
+    #[arg(long = "fixed-mod", value_name = "RULE", conflicts_with = "peptides")]
     pub fixed_mods: Option<Vec<String>>,
     /// Variable modification rule, `M[UNIMOD:35]`, or global isotope label, `<15N>`. Repeatable.
     ///
@@ -102,52 +74,43 @@ pub struct LibrarySettings {
     /// unlabelled and labelled, e.g. `--variable-mod '<15N>'`; labels: `<13C>`, `<15N>`,
     /// `<18O>`, `<D>`, or several applied together (`<13C><15N>`). A label does not count toward
     /// `--max-variable-mods`: it is one on/off choice per peptide, and it combines with every
-    /// variable site form. Giving any `--variable-mod` replaces the default, so keep it with `--variable-mod 'M[UNIMOD:35]' --variable-mod '<15N>'`.
-    #[cfg_attr(
-        feature = "clap",
-        arg(
-            long = "variable-mod",
-            value_name = "RULE",
-            conflicts_with = "peptides"
-        )
+    /// variable site form. Giving any `--variable-mod` replaces the default, so keep it with
+    /// `--variable-mod 'M[UNIMOD:35]' --variable-mod '<15N>'`.
+    #[arg(
+        long = "variable-mod",
+        value_name = "RULE",
+        conflicts_with = "peptides"
     )]
     pub variable_mods: Option<Vec<String>>,
     /// Maximum total number of variable modification placements per peptide. Variable global
     /// labels do not count toward it.
-    #[cfg_attr(
-        feature = "clap",
-        arg(long, value_name = "N", conflicts_with = "peptides")
-    )]
+    #[arg(long, value_name = "N", conflicts_with = "peptides")]
     pub max_variable_mods: Option<usize>,
     /// Drop fragments below this base-peak-relative intensity.
-    #[cfg_attr(feature = "clap", arg(long, value_name = "FRACTION"))]
+    #[arg(long, value_name = "FRACTION")]
     pub min_intensity: Option<f64>,
     /// Keep at most this many of the strongest fragments per precursor. Applied after
     /// `--min-intensity`, so a precursor with fewer surviving peaks keeps all of them.
-    #[cfg_attr(feature = "clap", arg(long, value_name = "N"))]
+    #[arg(long, value_name = "N")]
     pub max_fragments: Option<usize>,
     /// Give each target a decoy, made by `--decoy-method`.
-    #[cfg_attr(
-        feature = "clap",
-        arg(
-            long,
-            num_args = 0,
-            default_missing_value = "true",
-            overrides_with = "no_decoys"
-        )
+    #[arg(
+        long,
+        num_args = 0,
+        default_missing_value = "true",
+        overrides_with = "no_decoys"
     )]
     pub decoys: Option<bool>,
     /// How decoys are made.
-    #[cfg_attr(feature = "clap", arg(long, value_enum))]
+    #[arg(long, value_enum)]
     pub decoy_method: Option<DecoyMethod>,
     /// Seed for shuffled decoys.
-    #[cfg_attr(feature = "clap", arg(long, value_name = "N"))]
+    #[arg(long, value_name = "N")]
     pub decoy_seed: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
-#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum DecoyMethod {
     PseudoReverse,
     Shuffle,
@@ -155,7 +118,6 @@ pub enum DecoyMethod {
 
 /// The flags of a command that builds a library, for its arguments to `#[command(flatten)]`.
 /// Not [`LibrarySettings`] by itself: some of its flags conflict with `--peptides`.
-#[cfg(feature = "clap")]
 #[derive(Clone, Debug, clap::Args)]
 #[command(group(clap::ArgGroup::new("sequence_source").required(true).args(["fasta", "peptides"])))]
 pub struct LibraryFlags {
@@ -176,7 +138,6 @@ pub struct LibraryFlags {
     no_decoys: bool,
 }
 
-#[cfg(feature = "clap")]
 impl LibraryFlags {
     pub fn settings(&self) -> LibrarySettings {
         let mut settings = self.chosen.clone();
@@ -232,6 +193,16 @@ impl LibrarySettings {
         }
     }
 
+    /// These settings, with the default of everything that was not chosen. For a record of what a
+    /// program used.
+    pub fn filled(self) -> Self {
+        let mut filled = self.or(Self::defaults());
+        if filled.decoy_method != Some(DecoyMethod::Shuffle) {
+            filled.decoy_seed = None;
+        }
+        filled
+    }
+
     /// What applies when nobody chooses. No limit on the fragments, nor on the precursor m/z.
     fn defaults() -> Self {
         Self {
@@ -256,7 +227,6 @@ impl LibrarySettings {
 
     /// Add its default to the help of `arg`: from `self`, what the program wants different, or
     /// from this crate. For `#[command(mut_args(...))]` on the program's arguments.
-    #[cfg(feature = "clap")]
     pub fn show_default(self, arg: clap::Arg) -> clap::Arg {
         use clap::builder::StyledStr;
         use serde_json::Value;
@@ -312,7 +282,7 @@ impl LibrarySettings {
             decoys: Some(decoys),
             decoy_method: Some(decoy_method),
             decoy_seed,
-        } = self.or(Self::defaults())
+        } = self.filled()
         else {
             unreachable!("these have defaults");
         };
@@ -385,37 +355,7 @@ impl ResolvedSettings {
     }
 }
 
-/// As a configuration file would spell them, to record what a program used.
-impl From<ResolvedSettings> for LibrarySettings {
-    fn from(resolved: ResolvedSettings) -> Self {
-        let mz_range = resolved.precursors.mz_range;
-        let (decoy_method, decoy_seed) = match resolved.decoys {
-            Decoys::None => (None, None),
-            Decoys::PseudoReverse => (Some(DecoyMethod::PseudoReverse), None),
-            Decoys::Shuffle { seed } => (Some(DecoyMethod::Shuffle), Some(seed)),
-        };
-        Self {
-            model: Some(resolved.model.spec()),
-            missed_cleavages: Some(resolved.digestion.missed_cleavages),
-            min_length: Some(resolved.digestion.min_length),
-            max_length: Some(resolved.digestion.max_length),
-            min_charge: Some(resolved.precursors.min_charge),
-            max_charge: Some(resolved.precursors.max_charge),
-            min_precursor_mz: mz_range.map(|range| range.mz_min()),
-            max_precursor_mz: mz_range.map(|range| range.mz_max()),
-            fixed_mods: Some(resolved.fixed_mods),
-            variable_mods: Some(resolved.variable_mods),
-            max_variable_mods: Some(resolved.max_variable_mods),
-            min_intensity: Some(resolved.min_intensity),
-            max_fragments: resolved.max_fragments,
-            decoys: Some(resolved.decoys != Decoys::None),
-            decoy_method,
-            decoy_seed,
-        }
-    }
-}
-
-#[cfg(all(test, feature = "clap"))]
+#[cfg(test)]
 mod tests {
     use clap::Parser;
 
@@ -450,7 +390,9 @@ mod tests {
         .unwrap();
         let resolve = |argv: &[&str]| {
             let layers = flags(argv).or(file.clone()).or(ours());
-            layers.resolve().unwrap()
+            let resolved = layers.clone().resolve().unwrap();
+            assert_eq!(layers.filled().resolve().unwrap(), resolved);
+            resolved
         };
 
         let plain = resolve(&["--min-length", "9"]);
@@ -460,8 +402,6 @@ mod tests {
         assert_eq!(plain.digestion.missed_cleavages, 2);
         assert_eq!(plain.fixed_mods, ["K[UNIMOD:737]"]);
         assert_eq!(plain.decoys, Decoys::Shuffle { seed: 7 });
-        let recorded = LibrarySettings::from(plain.clone());
-        assert_eq!(recorded.resolve().unwrap(), plain);
 
         let reversed = resolve(&["--decoy-method", "pseudo-reverse"]);
         assert_eq!(reversed.decoys, Decoys::PseudoReverse);

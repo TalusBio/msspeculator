@@ -155,7 +155,7 @@ one peptide first, load the model and call `artifact.meta.config.check_precursor
 ### Take the settings from a user
 
 `LibrarySettings` holds what a user can choose, each field optional, and reads from a configuration
-file with serde. With the `clap` feature, `LibraryFlags` is the same settings as command-line flags,
+file with serde. `LibraryFlags` is the same settings as command-line flags,
 the ones `msspeculator-cli library` has. `or` puts one source of settings over another, and
 `resolve` fills in the defaults:
 
