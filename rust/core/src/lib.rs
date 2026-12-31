@@ -175,9 +175,6 @@ pub fn predict_peptide_charges_prepared(
     context: &PreparedContext,
     min_intensity: f64,
 ) -> Result<Vec<Prediction>> {
-    if pep.sequence.len() < 2 {
-        anyhow::bail!("peptide must have at least 2 residues");
-    }
     if charges.is_empty() {
         return Ok(Vec::new());
     }
@@ -241,12 +238,11 @@ pub fn predict_precursors(
         return Ok(Vec::new());
     };
     let seq_len = first.peptide.sequence.len();
-    if seq_len < 2
-        || precursors
-            .iter()
-            .any(|precursor| precursor.peptide.sequence.len() != seq_len)
+    if precursors
+        .iter()
+        .any(|precursor| precursor.peptide.sequence.len() != seq_len)
     {
-        anyhow::bail!("batch prediction requires peptides of one shared length >= 2");
+        anyhow::bail!("batch prediction requires peptides of one shared length");
     }
     // Runs of one peptidoform collapse to one encoder row, which each precursor names by index.
     let mut peptides: Vec<&peptide::Peptide> = Vec::with_capacity(precursors.len());

@@ -523,25 +523,11 @@ impl<'a> Predictor<'a> {
         let cfg = self.cfg();
         let d = cfg.d_model;
         let seq = pep.sequence.as_bytes();
-        // Guarded here and in `predict`: `encode` is public, and below `seq.len() - 1`
-        // would wrap to usize::MAX on an empty peptide and abort in an allocation.
-        if seq.len() < 2 {
-            return Err(anyhow!(
-                "peptide {:?} has {} residue(s); MS2 needs at least 2",
-                pep.sequence,
-                seq.len()
-            ));
-        }
+        // `encode` is public, and below `seq.len() - 1` would wrap to usize::MAX on an empty
+        // peptide and abort in an allocation.
+        cfg.check_length(seq.len())?;
         // Token layout is always [N] r1..rL [C], so T = L + 2 and residue i sits at column 1+i.
         let t = seq.len() + 2;
-        if t > cfg.max_len {
-            return Err(anyhow!(
-                "peptide of length {} needs {t} token columns, but the model's pos_emb holds \
-                 only max_len={}",
-                seq.len(),
-                cfg.max_len
-            ));
-        }
         // --- embed: token + position + routed mod vector ---
         // Eval routing sends named mods through comp_enc and mass-only mods through mass_enc,
         // never both; unmodified columns (termini included) contribute exactly zero (there is
@@ -611,24 +597,14 @@ impl<'a> Predictor<'a> {
             .first()
             .ok_or_else(|| anyhow!("cannot encode an empty peptide batch"))?;
         let seq_len = first.sequence.len();
-        if seq_len < 2 {
-            return Err(anyhow!(
-                "peptide batch contains a sequence shorter than 2 residues"
-            ));
-        }
+        let cfg = self.cfg();
+        cfg.check_length(seq_len)?;
         if peptides.iter().any(|pep| pep.sequence.len() != seq_len) {
             return Err(anyhow!("encode_batch requires one shared peptide length"));
         }
-        let cfg = self.cfg();
         let batch = peptides.len();
         let t = seq_len + 2;
         let d = cfg.d_model;
-        if t > cfg.max_len {
-            return Err(anyhow!(
-                "peptide length {seq_len} needs {t} token columns, but max_len={}",
-                cfg.max_len
-            ));
-        }
 
         let mods = tokenize::mod_arrays(&peptides, t)?;
         let token_emb = self.art.get2("model.token_emb.weight")?;
@@ -713,14 +689,8 @@ impl<'a> Predictor<'a> {
         let charge_emb = self.art.get2("model.charge_emb.weight")?;
         let mut ce = Array2::<f32>::zeros((charges.len(), d));
         for (i, &charge) in charges.iter().enumerate() {
-            // charge_emb has max_charge + 1 rows. Validate before converting to usize so a
-            // negative charge cannot wrap into an ndarray bounds assertion.
-            if charge < 1 || charge as usize > cfg.max_charge {
-                return Err(anyhow!(
-                    "charge {charge} is out of range; this model's charge_emb covers 1..={}",
-                    cfg.max_charge
-                ));
-            }
+            // Before the charge indexes charge_emb, which has max_charge + 1 rows.
+            cfg.check_charge(charge)?;
             ce.row_mut(i).assign(&charge_emb.row(charge as usize));
         }
 
@@ -787,14 +757,8 @@ impl<'a> Predictor<'a> {
                     "precursor names peptide {peptide_index} of a batch of {batch}"
                 ));
             }
-            // charge_emb has max_charge + 1 rows. Validate before converting to usize so a
-            // negative charge cannot wrap into an ndarray bounds assertion.
-            if charge < 1 || charge as usize > cfg.max_charge {
-                return Err(anyhow!(
-                    "charge {charge} is out of range; this model's charge_emb covers 1..={}",
-                    cfg.max_charge
-                ));
-            }
+            // Before the charge indexes charge_emb, which has max_charge + 1 rows.
+            cfg.check_charge(charge)?;
         }
 
         let mut frag = Array2::<f32>::zeros((precursors.len() * frag_pos, d));
