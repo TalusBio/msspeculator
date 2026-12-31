@@ -15,6 +15,7 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 
 use crate::progress::{Phase, Reporter};
+use crate::request::Digestion;
 
 const VALID_AA: &str = "GASPVTCLINDQKEMHFRYW";
 
@@ -47,10 +48,8 @@ impl std::fmt::Display for FastaId<'_> {
 
 /// The stripped residues of one spectrum's peptide.
 ///
-/// A view over the digest rather than a sequence of its own, because a decoy's residues are a
-/// permutation of its target's: pinning the termini and reading the interior backwards produces
-/// them on demand. A decoy therefore costs no allocation and no second copy of residues the FASTA
-/// already holds.
+/// A view rather than a sequence of its own. It can read the interior backwards with the termini
+/// pinned, so asking whether a reversal is a target needs no allocation.
 ///
 /// Residues are ASCII by construction, so the iterator yields bytes.
 #[derive(Clone, Copy)]
@@ -60,11 +59,9 @@ pub struct Residues<'a> {
 }
 
 impl<'a> Residues<'a> {
-    /// The peptide as digested.
+    /// The residues as written.
     ///
-    /// Public, like [`Self::pseudo_reversed`], because a caller assembling a [`SpectrumRow`] for
-    /// its own tests needs both; the pipeline calls exactly these two, so there is no third
-    /// arrangement that only a test executes.
+    /// Public because a caller assembling a [`SpectrumRow`] for its own tests needs it.
     ///
     /// [`SpectrumRow`]: crate::SpectrumRow
     pub fn target(source: &'a str) -> Self {
@@ -122,46 +119,85 @@ impl std::fmt::Display for Residues<'_> {
     }
 }
 
-/// The proteins whose digest produced one peptide.
+/// The names of the proteins one peptide came from.
+///
+/// Anything that can be iterated by reference for strings is one: an array, a `Vec<String>`, or a
+/// caller's own type.
+///
+/// ```
+/// use msspeculator_inference::ProteinNames;
+///
+/// /// Indices into a table the caller shares between peptides.
+/// struct Picked<'t> {
+///     table: &'t [String],
+///     members: Vec<usize>,
+/// }
+///
+/// impl<'x> IntoIterator for &'x Picked<'_> {
+///     type Item = &'x String;
+///     type IntoIter = Box<dyn Iterator<Item = &'x String> + 'x>;
+///     fn into_iter(self) -> Self::IntoIter {
+///         Box::new(self.members.iter().map(|&member| &self.table[member]))
+///     }
+/// }
+///
+/// let table = ["P1", "P2", "P3"].map(String::from);
+/// let picked = Picked { table: &table, members: vec![0, 2] };
+/// let proteins: &dyn ProteinNames = &picked;
+/// let mut names = Vec::new();
+/// proteins.each(&mut |name| names.push(name.to_string()));
+/// assert_eq!(names, ["P1", "P3"]);
+/// ```
+///
+/// The names are only copied into the library: they do not affect prediction, decoy groups or
+/// which decoys are generated. There may be none, but an empty string is refused. They may be
+/// walked more than once, and must be the same each time. A generated decoy carries its target's
+/// names, each prefixed with `DECOY_`.
+pub trait ProteinNames {
+    fn each(&self, visit: &mut dyn FnMut(&str));
+}
+
+impl<T> ProteinNames for T
+where
+    for<'x> &'x T: IntoIterator,
+    for<'x> <&'x T as IntoIterator>::Item: AsRef<str>,
+{
+    fn each(&self, visit: &mut dyn FnMut(&str)) {
+        for name in self {
+            visit(name.as_ref());
+        }
+    }
+}
+
+/// The proteins of one spectrum, with the decoy prefix where it applies.
 ///
 /// A list rather than a joined string. DIA-NN's `;` separator is a property of that one format,
 /// so only its writer should have to know about it; a group that arrives pre-joined has to be
 /// split apart again by everything else, on a delimiter a FASTA identifier is free to contain.
-///
-/// One representation: a table of identifiers plus this peptide's indices into it, which is what
-/// the digest holds. A caller assembling a row by hand builds the same shape rather than a
-/// parallel one, so no arrangement is executed only by tests.
 #[derive(Clone, Copy)]
 pub struct ProteinGroup<'a> {
-    identifiers: &'a [String],
-    members: &'a [u32],
+    names: &'a dyn ProteinNames,
     prefix: &'static str,
 }
 
 impl<'a> ProteinGroup<'a> {
-    /// Build a group, for a caller assembling a [`SpectrumRow`] itself.
-    ///
-    /// `members` indexes `identifiers`, so the same identifier table can back many peptides;
-    /// a group standing alone passes `&[0, 1, ..]`.
-    ///
-    /// [`SpectrumRow`]: crate::SpectrumRow
-    pub fn new(identifiers: &'a [String], members: &'a [u32], decoy: bool) -> Self {
+    /// Build a group, for a caller assembling a [`SpectrumRow`](crate::SpectrumRow) itself.
+    /// `decoy` prefixes every name with `DECOY_`.
+    pub fn new(names: &'a dyn ProteinNames, decoy: bool) -> Self {
         Self {
-            identifiers,
-            members,
+            names,
             prefix: if decoy { DECOY_PREFIX } else { "" },
         }
     }
 
-    /// The proteins, ordered by identifier.
-    ///
-    /// Takes `self` rather than `&self`, which `Copy` makes free, so the iterator outlives the
-    /// group it came from and a caller can hand it straight to a `for` or a `join`.
-    pub fn iter(self) -> impl Iterator<Item = FastaId<'a>> {
-        self.members.iter().map(move |&member| FastaId {
-            prefix: self.prefix,
-            id: &self.identifiers[member as usize],
-        })
+    /// Visit the proteins in the order given. A FASTA build orders them by identifier.
+    pub fn each(self, mut visit: impl FnMut(FastaId<'_>)) {
+        self.names.each(&mut |id| {
+            visit(FastaId {
+                prefix: self.prefix,
+                id,
+            });
+        });
     }
 }
 
@@ -197,13 +233,6 @@ struct DigestedPeptide {
     proteins: Span,
 }
 
-/// What the digest is allowed to cut.
-pub(crate) struct DigestRules {
-    pub(crate) missed_cleavages: usize,
-    pub(crate) min_length: usize,
-    pub(crate) max_length: usize,
-}
-
 /// A FASTA and its tryptic digest.
 ///
 /// Held behind an `Arc` so a [`PeptideRef`] handed to the enumeration loop is twelve bytes and an
@@ -227,7 +256,7 @@ impl Digest {
     /// record's residues go straight into the blob, and the peptides it yields are recorded as
     /// spans before the next record is read. Grouping the spans by sequence happens once at the
     /// end, on a table that holds no strings at all.
-    pub(crate) fn read(path: &Path, rules: &DigestRules, reporter: &Reporter<'_>) -> Result<Self> {
+    pub(crate) fn read(path: &Path, rules: &Digestion, reporter: &Reporter<'_>) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("opening FASTA {}", path.display()))?;
         // The progress denominator, read once. A file whose length will not come back still
         // digests; it reports against zero, which `Progress::fraction` answers as 0.0.
@@ -298,8 +327,11 @@ impl Digest {
         self.peptides.len()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.peptides.is_empty()
+    /// The longest peptide, or `None` for a digest that produced none.
+    pub(crate) fn longest(&self) -> Option<&str> {
+        let length = |peptide: &&DigestedPeptide| peptide.residues.end - peptide.residues.start;
+        let longest = self.peptides.iter().max_by_key(length)?;
+        Some(self.proteome.slice(longest.residues))
     }
 
     fn residues_at(&self, index: usize) -> &str {
@@ -349,18 +381,23 @@ impl PeptideRef {
     /// `decoy` picks the spelling rather than the membership: a decoy is the reversal of this
     /// peptide, so it belongs to the same proteins and differs only in carrying the prefix.
     pub(crate) fn proteins(&self, decoy: bool) -> ProteinGroup<'_> {
+        ProteinGroup::new(self, decoy)
+    }
+}
+
+/// Walks the shared table, so naming a peptide's proteins allocates nothing.
+impl ProteinNames for PeptideRef {
+    fn each(&self, visit: &mut dyn FnMut(&str)) {
         let span = self.digest.peptides[self.index as usize].proteins;
-        ProteinGroup::new(
-            &self.digest.proteome.accessions,
-            &self.digest.memberships[span.start as usize..span.end as usize],
-            decoy,
-        )
+        for &member in &self.digest.memberships[span.start as usize..span.end as usize] {
+            visit(&self.digest.proteome.accessions[member as usize]);
+        }
     }
 }
 
 /// Accumulates the blob and the ungrouped peptide table while the FASTA is being read.
 struct Builder<'a> {
-    rules: &'a DigestRules,
+    rules: &'a Digestion,
     proteome: Proteome,
     /// Every tryptic peptide the digest found, with the protein it came from, before grouping.
     /// Duplicates are expected: grouping them is what discovers a shared peptide.
@@ -375,7 +412,7 @@ struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    fn new(rules: &'a DigestRules) -> Self {
+    fn new(rules: &'a Digestion) -> Self {
         Self {
             rules,
             proteome: Proteome {
@@ -486,7 +523,7 @@ fn too_many_proteins() -> anyhow::Error {
 }
 
 /// Tryptic peptides of one protein, as spans offset by where that protein sits in the blob.
-fn tryptic_spans(sequence: &str, base: u32, rules: &DigestRules) -> Vec<Span> {
+fn tryptic_spans(sequence: &str, base: u32, rules: &Digestion) -> Vec<Span> {
     let bytes = sequence.as_bytes();
     let mut sites = vec![0usize];
     for (i, &aa) in bytes.iter().enumerate() {
@@ -524,15 +561,15 @@ mod tests {
 
     use crate::scratch::Scratch;
 
-    fn rules(missed: usize, min: usize, max: usize) -> DigestRules {
-        DigestRules {
+    fn rules(missed: usize, min: usize, max: usize) -> Digestion {
+        Digestion {
             missed_cleavages: missed,
             min_length: min,
             max_length: max,
         }
     }
 
-    fn digest(contents: &str, rules: DigestRules) -> Arc<Digest> {
+    fn digest(contents: &str, rules: Digestion) -> Arc<Digest> {
         let scratch = Scratch::holding("digest.fasta", contents);
         Arc::new(Digest::read(scratch.path(), &rules, &Reporter::new(None)).unwrap())
     }
@@ -547,11 +584,11 @@ mod tests {
     }
 
     fn group(peptide: &PeptideRef, decoy: bool) -> Vec<String> {
+        let mut names = Vec::new();
         peptide
             .proteins(decoy)
-            .iter()
-            .map(|id| id.to_string())
-            .collect()
+            .each(|id| names.push(id.to_string()));
+        names
     }
 
     fn sequences(digest: &Arc<Digest>) -> Vec<String> {

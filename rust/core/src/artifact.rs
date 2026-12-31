@@ -3,9 +3,11 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use safetensors::SafeTensors;
 use serde::Deserialize;
+
+use crate::peptide::Peptide;
 
 /// Artifact schema this build reads.
 ///
@@ -37,6 +39,37 @@ pub struct Config {
     pub max_charge: usize,
     pub n_ion: usize,
     pub context_dim: usize,
+}
+
+impl Config {
+    /// Whether the model takes this precursor. Reached as `artifact.meta.config`, so a caller can
+    /// ask before it commits to a prediction.
+    ///
+    /// # Errors
+    ///
+    /// Naming the peptide and the limit it breaks.
+    pub fn check_precursor(&self, peptide: &Peptide, charge: i64) -> Result<()> {
+        self.check_length(peptide.length())
+            .and_then(|()| self.check_charge(charge))
+            .with_context(|| format!("cannot predict {}/{charge}", peptide.modified_sequence()))
+    }
+
+    /// A fragment needs two residues; the terminal tokens take two of the `max_len` positions.
+    pub fn check_length(&self, residues: usize) -> Result<()> {
+        let max = self.max_len.saturating_sub(2);
+        if !(2..=max).contains(&residues) {
+            bail!("peptide length {residues} is out of range; this model takes 2..={max}");
+        }
+        Ok(())
+    }
+
+    pub fn check_charge(&self, charge: i64) -> Result<()> {
+        let max = self.max_charge;
+        if charge < 1 || charge as usize > max {
+            bail!("charge {charge} is out of range; this model takes 1..={max}");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]

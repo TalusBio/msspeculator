@@ -84,7 +84,8 @@ cargo run -q --release -p msspeculator-cli -- \
 
 Add `--decoys` to include pseudo-reversed target-decoy entries. The generator preserves the first
 and last residues, skips sequence collisions with targets, and marks decoys in either output
-format.
+format. `--decoy-method shuffle` shuffles the internal residues instead, from `--decoy-seed`, and
+retries on a collision with a target or another decoy.
 mzSpecLib entries also carry a shared numeric `msspeculator:decoy_group` on each target/decoy pair, one
 per target peptidoform and charge. A collision-skipped pair keeps the ID on its target only. DIA-NN
 has no column for that relationship.

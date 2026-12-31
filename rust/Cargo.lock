@@ -379,6 +379,7 @@ name = "msspeculator-inference"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "clap",
  "flate2",
  "msspeculator-core",
  "serde",

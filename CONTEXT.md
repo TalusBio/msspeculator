@@ -34,8 +34,8 @@ Which precursors a library keeps: those whose monoisotopic m/z lies in an inclus
 Precursors outside it are never predicted.
 
 **Decoy**:
-A pseudo-reversed peptidoform emitted alongside its target so a search engine can estimate false
-discovery. Skipped when its stripped sequence collides with a real target.
+A rearranged peptidoform emitted so a search engine can estimate false discovery, normally
+alongside its target. A generated one is skipped when it collides with a real target.
 
 ### Model and context
 

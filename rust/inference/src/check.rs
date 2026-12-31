@@ -11,8 +11,8 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::library::StreamOptions;
 use crate::provenance::{sidecar_path, Settings};
+use crate::request::LibraryRequest;
 
 /// The blocks of a provenance that only a build can fill, by top-level key.
 ///
@@ -79,22 +79,22 @@ impl fmt::Display for Difference {
     }
 }
 
-/// Whether the library at `library` was built the way `opts` describes.
+/// Whether the library at `library` was built the way `request` describes.
 ///
-/// Resolves what `opts` mean and hands them to [`check_against`]. That resolution is the whole
-/// cost: it hashes the FASTA, which is a full read of it, and it hashes a file-backed model. A
+/// Resolves what the request means and hands it to [`check_against`]. That resolution is the whole
+/// cost: it hashes the source file, which is a full read of it, and it hashes a file-backed model. A
 /// caller that already holds the [`Settings`] it is about to write should call `check_against`
 /// and pay neither.
 ///
-/// The options are not validated here. A check is read-only, and refusing to compare because a
+/// The request is not validated here. A check is read-only, and refusing to compare because a
 /// charge range is inverted would report an options-side mistake as something wrong with the
 /// library on disk.
 pub fn check_library(
     library: &Path,
     sidecar: Option<&Path>,
-    opts: &StreamOptions<'_>,
+    request: &LibraryRequest<'_>,
 ) -> Result<LibraryCheck> {
-    let expected = Settings::resolve(opts, &opts.model.digest()?)?;
+    let expected = Settings::resolve(request, &request.prediction.model.digest()?)?;
     Ok(check_against(library, sidecar, &expected))
 }
 
@@ -216,29 +216,42 @@ mod tests {
     use super::*;
     use crate::library::{LibrarySink, LibraryStats};
     use crate::provenance::write_sidecar;
+    use crate::request::{
+        Decoys, Digestion, Modifications, PrecursorRules, PredictionSettings, Source,
+    };
     use crate::scratch::Scratch;
     use msspeculator_core::{BuiltinModel, ModelSource};
     use std::path::PathBuf;
 
-    fn options(fasta: &Path) -> StreamOptions<'_> {
-        StreamOptions {
-            model: ModelSource::Builtin(BuiltinModel::SmallV0),
-            fasta,
-            activation: None,
-            ms_context: None,
-            chrom_context: None,
-            min_intensity: 0.01,
-            missed_cleavages: 2,
-            min_length: 7,
-            max_length: 30,
-            min_charge: 2,
-            max_charge: 4,
-            precursor_mz_range: None,
-            fixed_mods: &[],
-            variable_mods: &[],
-            max_variable_mods: 1,
-            max_fragments: None,
-            generate_decoys: false,
+    fn request(path: &Path) -> LibraryRequest<'_> {
+        LibraryRequest {
+            source: Source::Fasta {
+                path,
+                digestion: Digestion {
+                    missed_cleavages: 2,
+                    min_length: 7,
+                    max_length: 30,
+                },
+                modifications: Modifications {
+                    fixed: &[],
+                    variable: &[],
+                    max_variable: 1,
+                },
+                precursors: PrecursorRules {
+                    min_charge: 2,
+                    max_charge: 4,
+                    mz_range: None,
+                },
+            },
+            decoys: Decoys::None,
+            prediction: PredictionSettings {
+                model: ModelSource::Builtin(BuiltinModel::SmallV0),
+                activation: None,
+                ms_context: None,
+                chrom_context: None,
+                min_intensity: 0.01,
+                max_fragments: None,
+            },
             progress: None,
         }
     }
@@ -248,18 +261,18 @@ mod tests {
     /// An output block and an anchor check measured from a loaded artifact ride along, neither of
     /// which a reader checking the library can have. Both are therefore what the comparison has to
     /// look past, so both are here rather than defaulted away.
-    fn provenance_for(opts: &StreamOptions<'_>) -> crate::provenance::LibraryProvenance {
+    fn provenance_for(request: &LibraryRequest<'_>) -> crate::provenance::LibraryProvenance {
         let mut provenance = crate::provenance::tests::sample();
-        provenance.settings = Settings::resolve(opts, BuiltinModel::SmallV0.digest()).unwrap();
+        provenance.settings = Settings::resolve(request, BuiltinModel::SmallV0.digest()).unwrap();
         provenance
     }
 
     /// A library whose provenance lives only in a sidecar, which is the DIA-NN TSV case.
-    fn built_at(sidecar: PathBuf, opts: &StreamOptions<'_>) -> Scratch {
+    fn built_at(sidecar: PathBuf, request: &LibraryRequest<'_>) -> Scratch {
         let sidecar = Scratch::at(sidecar);
         write_sidecar(
             sidecar.path(),
-            &provenance_for(opts),
+            &provenance_for(request),
             &LibraryStats::default(),
         )
         .unwrap();
@@ -267,12 +280,12 @@ mod tests {
     }
 
     /// The same, beside the library it describes, which is where a check looks by default.
-    fn built(library: &Scratch, opts: &StreamOptions<'_>) -> Scratch {
-        built_at(sidecar_path(library.path()), opts)
+    fn built(library: &Scratch, request: &LibraryRequest<'_>) -> Scratch {
+        built_at(sidecar_path(library.path()), request)
     }
 
     /// A library whose provenance is in its own header, which is the mzSpecLib case.
-    fn built_with_header(library: &Scratch, opts: &StreamOptions<'_>, compress: bool) {
+    fn built_with_header(library: &Scratch, request: &LibraryRequest<'_>, compress: bool) {
         let file = std::fs::File::create(library.path()).unwrap();
         let writer: Box<dyn std::io::Write + Send> = if compress {
             Box::new(flate2::write::GzEncoder::new(
@@ -283,7 +296,7 @@ mod tests {
             Box::new(file)
         };
         let mut sink = crate::mzspeclib::MzSpecLibSink::new(writer, library.path());
-        sink.header(&provenance_for(opts)).unwrap();
+        sink.header(&provenance_for(request)).unwrap();
         sink.finish().unwrap();
     }
 
@@ -293,9 +306,9 @@ mod tests {
 
     /// What a check would compare these options against, resolved the way `check_library` does —
     /// the model's digest from the model, not from a constant a test chose.
-    fn settings(opts: &StreamOptions<'_>) -> BTreeMap<String, String> {
+    fn settings(request: &LibraryRequest<'_>) -> BTreeMap<String, String> {
         comparable(
-            Settings::resolve(opts, &opts.model.digest().unwrap())
+            Settings::resolve(request, &request.prediction.model.digest().unwrap())
                 .unwrap()
                 .attributes(),
         )
@@ -304,7 +317,7 @@ mod tests {
     #[test]
     fn legacy_fasta_input_fields_compare_with_tagged_fasta_source() {
         let fasta = Scratch::holding("legacy.fasta", ">P1\nPEPTIDEK\n");
-        let expected = Settings::resolve(&options(fasta.path()), BuiltinModel::SmallV0.digest())
+        let expected = Settings::resolve(&request(fasta.path()), BuiltinModel::SmallV0.digest())
             .unwrap()
             .attributes();
         let mut legacy = expected.clone();
@@ -324,45 +337,47 @@ mod tests {
     /// from [`Settings`] is a knob two libraries can differ by while comparing equal, which is the
     /// one way this can give a wrong answer rather than no answer.
     ///
-    /// Adding a `StreamOptions` field means adding a line here.
+    /// Adding a field to `LibraryRequest` or anything it holds means adding a line here.
     #[test]
     fn every_option_that_changes_the_library_changes_the_settings() {
         let fasta = Scratch::holding("knobs.fasta", ">P1\nPEPTIDEKPEPTIDER\n");
         let other = Scratch::holding("knobs-other.fasta", ">P1\nPEPTIDEKPEPTIDERK\n");
         let weights = Scratch::holding("knobs.safetensors", "not a real artifact, only hashed");
-        let baseline = settings(&options(fasta.path()));
+        let baseline = settings(&request(fasta.path()));
         let named = msspeculator_core::MsContext::Named("setup".into());
         let mods = ["C[UNIMOD:4]".to_string()];
-        // The lifetime is named rather than elided: written as `&dyn Fn(&mut StreamOptions<'_>)`
+        // The lifetime is named rather than elided: written as `&dyn Fn(&mut LibraryRequest<'_>)`
         // the struct's lifetime is higher-ranked, and every borrowed field a knob assigns would
         // have to be `'static`.
-        type Knob<'a> = dyn Fn(&mut StreamOptions<'a>) + 'a;
+        type Knob<'a> = dyn Fn(&mut LibraryRequest<'a>) + 'a;
         let range = crate::library::PrecursorMzRange::new(400.0, 1000.0).unwrap();
         let knobs: [(&str, &Knob<'_>); 17] = [
-            ("model", &|o| {
-                o.model = ModelSource::File(weights.path().into());
+            ("model", &|r| {
+                r.prediction.model = ModelSource::File(weights.path().into());
             }),
-            ("fasta", &|o| o.fasta = other.path()),
-            ("activation", &|o| o.activation = Some("relu")),
-            ("ms_context", &|o| o.ms_context = Some(&named)),
-            ("chrom_context", &|o| o.chrom_context = Some("dsA")),
-            ("min_intensity", &|o| o.min_intensity = 0.5),
-            ("missed_cleavages", &|o| o.missed_cleavages = 3),
-            ("min_length", &|o| o.min_length = 8),
-            ("max_length", &|o| o.max_length = 25),
-            ("min_charge", &|o| o.min_charge = 3),
-            ("max_charge", &|o| o.max_charge = 5),
-            ("precursor_mz_range", &|o| {
-                o.precursor_mz_range = Some(range)
+            ("fasta", &|r| r.source = request(other.path()).source),
+            ("activation", &|r| r.prediction.activation = Some("relu")),
+            ("ms_context", &|r| r.prediction.ms_context = Some(&named)),
+            ("chrom_context", &|r| {
+                r.prediction.chrom_context = Some("dsA");
             }),
-            ("fixed_mods", &|o| o.fixed_mods = &mods),
-            ("variable_mods", &|o| o.variable_mods = &mods),
-            ("max_variable_mods", &|o| o.max_variable_mods = 2),
-            ("max_fragments", &|o| o.max_fragments = Some(8)),
-            ("generate_decoys", &|o| o.generate_decoys = true),
+            ("min_intensity", &|r| r.prediction.min_intensity = 0.5),
+            ("missed_cleavages", &|r| {
+                r.fasta_mut().0.missed_cleavages = 3
+            }),
+            ("min_length", &|r| r.fasta_mut().0.min_length = 8),
+            ("max_length", &|r| r.fasta_mut().0.max_length = 25),
+            ("min_charge", &|r| r.fasta_mut().2.min_charge = 3),
+            ("max_charge", &|r| r.fasta_mut().2.max_charge = 5),
+            ("mz_range", &|r| r.fasta_mut().2.mz_range = Some(range)),
+            ("fixed", &|r| r.fasta_mut().1.fixed = &mods),
+            ("variable", &|r| r.fasta_mut().1.variable = &mods),
+            ("max_variable", &|r| r.fasta_mut().1.max_variable = 2),
+            ("max_fragments", &|r| r.prediction.max_fragments = Some(8)),
+            ("decoys", &|r| r.decoys = Decoys::PseudoReverse),
         ];
         for (knob, change) in knobs {
-            let mut changed = options(fasta.path());
+            let mut changed = request(fasta.path());
             change(&mut changed);
             assert_ne!(
                 settings(&changed),
@@ -371,7 +386,7 @@ mod tests {
             );
         }
         // `progress` is the one option that does not, because it changes nothing on the way out.
-        let mut watched = options(fasta.path());
+        let mut watched = request(fasta.path());
         watched.progress = Some(&|_| {});
         assert_eq!(settings(&watched), baseline, "progress is not a setting");
     }
@@ -383,7 +398,7 @@ mod tests {
     #[test]
     fn the_compared_constants_are_published_values() {
         let fasta = Scratch::holding("constants.fasta", ">P1\nPEPTIDEK\n");
-        let settings = settings(&options(fasta.path()));
+        let settings = settings(&request(fasta.path()));
         for (key, value) in [
             ("digestion.enzyme", "trypsin"),
             ("decoys.method", "pseudo-reverse"),
@@ -401,9 +416,9 @@ mod tests {
     fn a_library_these_options_would_produce_is_the_same_library() {
         let fasta = Scratch::holding("check.fasta", ">P1\nPEPTIDEK\n");
         let library = tsv("check.tsv");
-        let _sidecar = built(&library, &options(fasta.path()));
+        let _sidecar = built(&library, &request(fasta.path()));
         assert_eq!(
-            check_library(library.path(), None, &options(fasta.path())).unwrap(),
+            check_library(library.path(), None, &request(fasta.path())).unwrap(),
             LibraryCheck::Same,
             "a release, a path, a format and an anchor measurement are not settings"
         );
@@ -413,11 +428,9 @@ mod tests {
     fn a_changed_setting_is_the_only_difference() {
         let fasta = Scratch::holding("changed.fasta", ">P1\nPEPTIDEK\n");
         let library = tsv("changed.tsv");
-        let _sidecar = built(&library, &options(fasta.path()));
-        let searching = StreamOptions {
-            missed_cleavages: 3,
-            ..options(fasta.path())
-        };
+        let _sidecar = built(&library, &request(fasta.path()));
+        let mut searching = request(fasta.path());
+        searching.fasta_mut().0.missed_cleavages = 3;
         assert_eq!(
             check_library(library.path(), None, &searching).unwrap(),
             LibraryCheck::Different(vec![Difference {
@@ -435,9 +448,9 @@ mod tests {
         let original = Scratch::holding("built.fasta", ">P1\nPEPTIDEK\n");
         let searched = Scratch::holding("searched.fasta", ">P1\nPEPTIDEKK\n");
         let library = tsv("fasta.tsv");
-        let _sidecar = built(&library, &options(original.path()));
+        let _sidecar = built(&library, &request(original.path()));
         let LibraryCheck::Different(differences) =
-            check_library(library.path(), None, &options(searched.path())).unwrap()
+            check_library(library.path(), None, &request(searched.path())).unwrap()
         else {
             panic!("a library from another proteome is not the same library");
         };
@@ -451,20 +464,16 @@ mod tests {
     fn a_setting_dropped_from_a_rebuild_is_a_difference() {
         let fasta = Scratch::holding("dropped.fasta", ">P1\nPEPTIDEK\n");
         let library = tsv("dropped.tsv");
-        let _sidecar = built(
-            &library,
-            &StreamOptions {
-                max_fragments: Some(15),
-                ..options(fasta.path())
-            },
-        );
+        let mut capped = request(fasta.path());
+        capped.prediction.max_fragments = Some(15);
+        let _sidecar = built(&library, &capped);
         let difference = Difference {
             key: "fragments.max_fragments".into(),
             library: Some("15".into()),
             expected: None,
         };
         assert_eq!(
-            check_library(library.path(), None, &options(fasta.path())).unwrap(),
+            check_library(library.path(), None, &request(fasta.path())).unwrap(),
             LibraryCheck::Different(vec![difference.clone()])
         );
         assert_eq!(
@@ -480,9 +489,9 @@ mod tests {
     fn a_header_is_read_in_place_of_a_sidecar_and_agrees_with_one() {
         let fasta = Scratch::holding("header.fasta", ">P1\nPEPTIDEK\n");
         let library = Scratch::new("header.mzspeclib.txt");
-        built_with_header(&library, &options(fasta.path()), false);
+        built_with_header(&library, &request(fasta.path()), false);
         assert_eq!(
-            check_library(library.path(), None, &options(fasta.path())).unwrap(),
+            check_library(library.path(), None, &request(fasta.path())).unwrap(),
             LibraryCheck::Same
         );
     }
@@ -492,7 +501,7 @@ mod tests {
         let fasta = Scratch::holding("unknown.fasta", ">P1\nPEPTIDEK\n");
         let library = tsv("unknown.tsv");
         assert_eq!(
-            check_library(library.path(), None, &options(fasta.path())).unwrap(),
+            check_library(library.path(), None, &request(fasta.path())).unwrap(),
             LibraryCheck::Unknown
         );
     }
@@ -509,7 +518,7 @@ mod tests {
         let _sidecar = Scratch::holding_at(sidecar_path(unparseable.path()), "{ not json");
         for library in [binary.path(), missing.as_path(), unparseable.path()] {
             assert_eq!(
-                check_library(library, None, &options(fasta.path())).unwrap(),
+                check_library(library, None, &request(fasta.path())).unwrap(),
                 LibraryCheck::Unknown,
                 "{}",
                 library.display()
@@ -525,14 +534,14 @@ mod tests {
         let fasta = Scratch::holding("elsewhere.fasta", ">P1\nPEPTIDEK\n");
         let library = tsv("elsewhere.tsv");
         let named = Scratch::new("elsewhere-config.json");
-        let _sidecar = built_at(named.path().to_path_buf(), &options(fasta.path()));
+        let _sidecar = built_at(named.path().to_path_buf(), &request(fasta.path()));
         assert_eq!(
-            check_library(library.path(), None, &options(fasta.path())).unwrap(),
+            check_library(library.path(), None, &request(fasta.path())).unwrap(),
             LibraryCheck::Unknown,
             "nothing beside the library to find"
         );
         assert_eq!(
-            check_library(library.path(), Some(named.path()), &options(fasta.path())).unwrap(),
+            check_library(library.path(), Some(named.path()), &request(fasta.path())).unwrap(),
             LibraryCheck::Same
         );
     }
@@ -544,13 +553,13 @@ mod tests {
     fn the_conventional_sidecar_is_still_read_when_another_is_named() {
         let fasta = Scratch::holding("both.fasta", ">P1\nPEPTIDEK\n");
         let library = tsv("both.tsv");
-        let _beside_it = built(&library, &options(fasta.path()));
+        let _beside_it = built(&library, &request(fasta.path()));
         let not_written_yet = Scratch::new("both-elsewhere.json").path().to_path_buf();
         assert_eq!(
             check_library(
                 library.path(),
                 Some(&not_written_yet),
-                &options(fasta.path())
+                &request(fasta.path())
             )
             .unwrap(),
             LibraryCheck::Same
@@ -562,9 +571,9 @@ mod tests {
     fn a_compressed_library_is_read_through_its_own_suffix() {
         let fasta = Scratch::holding("gz.fasta", ">P1\nPEPTIDEK\n");
         let library = Scratch::new("gz.mzspeclib.txt.gz");
-        built_with_header(&library, &options(fasta.path()), true);
+        built_with_header(&library, &request(fasta.path()), true);
         assert_eq!(
-            check_library(library.path(), None, &options(fasta.path())).unwrap(),
+            check_library(library.path(), None, &request(fasta.path())).unwrap(),
             LibraryCheck::Same
         );
     }
@@ -591,13 +600,13 @@ mod tests {
     fn a_setting_group_from_a_later_release_is_a_difference() {
         let fasta = Scratch::holding("future.fasta", ">P1\nPEPTIDEK\n");
         let library = tsv("future.tsv");
-        let sidecar = built(&library, &options(fasta.path()));
+        let sidecar = built(&library, &request(fasta.path()));
         let mut document: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(sidecar.path()).unwrap()).unwrap();
         document["enzymes"] = serde_json::json!({ "name": "chymotrypsin" });
         std::fs::write(sidecar.path(), document.to_string()).unwrap();
         assert_eq!(
-            check_library(library.path(), None, &options(fasta.path())).unwrap(),
+            check_library(library.path(), None, &request(fasta.path())).unwrap(),
             LibraryCheck::Different(vec![Difference {
                 key: "enzymes.name".into(),
                 library: Some("chymotrypsin".into()),
@@ -618,7 +627,7 @@ mod tests {
             r#"{"hello": "world", "digestion": {"missed_cleavages": 9}}"#,
         );
         assert_eq!(
-            check_library(library.path(), None, &options(fasta.path())).unwrap(),
+            check_library(library.path(), None, &request(fasta.path())).unwrap(),
             LibraryCheck::Unknown
         );
     }

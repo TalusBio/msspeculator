@@ -11,7 +11,9 @@ use anyhow::{Context, Result};
 use msspeculator_core::Artifact;
 use serde_json::Value;
 
-use crate::library::{LibraryStats, PrecursorMzRange, StreamOptions};
+use crate::library::{LibraryStats, PrecursorMzRange};
+use crate::peptide_library::digest_groups;
+use crate::request::{Decoys, LibraryRequest, Source};
 
 /// What produced a library, and from what.
 ///
@@ -105,13 +107,24 @@ pub struct Inputs {
     pub sequence: SequenceInput,
 }
 
-/// One sequence source. The tag makes FASTA and peptide TSV mutually exclusive
-/// in the published provenance, and keeps their path and digest together.
+/// One sequence source. The tag makes the sources mutually exclusive in the published
+/// provenance, and keeps a file's path and digest together.
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SequenceInput {
-    Fasta { path: String, blake2b_256: String },
-    Peptides { path: String, blake2b_256: String },
+    Fasta {
+        path: String,
+        blake2b_256: String,
+    },
+    Peptides {
+        path: String,
+        blake2b_256: String,
+    },
+    /// Peptides the caller held. The digest is over one JSON line per supplied peptide, in order:
+    /// `[proforma, charge, [protein, ..], decoy, group]`.
+    InMemoryPeptides {
+        blake2b_256: String,
+    },
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -340,46 +353,85 @@ impl Settings {
     /// Resolve every knob as it applied, not as it was typed: defaults are recorded explicitly.
     ///
     /// Nothing here loads a model — a [`ModelSource`](msspeculator_core::ModelSource) reports its
-    /// own digest — but the FASTA is hashed, which is a full read of it.
-    pub(crate) fn resolve(opts: &StreamOptions<'_>, model_digest: &str) -> Result<Self> {
+    /// own digest — but the source is hashed, which is a full read of a file.
+    pub(crate) fn resolve(request: &LibraryRequest<'_>, model_digest: &str) -> Result<Self> {
+        let prediction = &request.prediction;
+        let file = |path: &Path| -> Result<(String, String)> {
+            let digest = msspeculator_core::digest_file(path)?;
+            Ok((path.display().to_string(), digest))
+        };
+        let list_collisions = "retry_reverse_flanks_or_shuffle_then_skip_on_peptidoform_collision";
+        let (sequence, digestion, modifications, collision_policy) = match &request.source {
+            Source::Fasta {
+                path,
+                digestion,
+                modifications,
+                precursors,
+            } => {
+                let (path, blake2b_256) = file(path)?;
+                (
+                    SequenceInput::Fasta { path, blake2b_256 },
+                    Some(Digestion {
+                        enzyme: "trypsin",
+                        missed_cleavages: digestion.missed_cleavages,
+                        min_length: digestion.min_length,
+                        max_length: digestion.max_length,
+                        min_charge: precursors.min_charge,
+                        max_charge: precursors.max_charge,
+                        precursor_mz_range: precursors.mz_range,
+                    }),
+                    Some(Modifications {
+                        fixed: modifications.fixed.to_vec(),
+                        variable: modifications.variable.to_vec(),
+                        max_variable_mods: modifications.max_variable,
+                    }),
+                    match request.decoys {
+                        Decoys::None | Decoys::PseudoReverse => {
+                            "skip_if_stripped_sequence_is_a_target"
+                        }
+                        Decoys::Shuffle { seed: _ } => {
+                            "retry_shuffle_then_skip_on_stripped_sequence_collision"
+                        }
+                    },
+                )
+            }
+            Source::Table(path) => {
+                let (path, blake2b_256) = file(path)?;
+                let sequence = SequenceInput::Peptides { path, blake2b_256 };
+                (sequence, None, None, list_collisions)
+            }
+            Source::Peptides(groups) => {
+                let blake2b_256 = digest_groups(groups)?;
+                let sequence = SequenceInput::InMemoryPeptides { blake2b_256 };
+                (sequence, None, None, list_collisions)
+            }
+        };
         Ok(Self {
             inputs: Inputs {
-                model: opts.model.spec(),
+                model: prediction.model.spec(),
                 model_blake2b_256: model_digest.to_string(),
-                activation_override: opts.activation.map(str::to_string),
-                sequence: SequenceInput::Fasta {
-                    path: opts.fasta.display().to_string(),
-                    blake2b_256: msspeculator_core::digest_file(opts.fasta)?,
-                },
+                activation_override: prediction.activation.map(str::to_string),
+                sequence,
             },
-            digestion: Some(Digestion {
-                enzyme: "trypsin",
-                missed_cleavages: opts.missed_cleavages,
-                min_length: opts.min_length,
-                max_length: opts.max_length,
-                min_charge: opts.min_charge,
-                max_charge: opts.max_charge,
-                precursor_mz_range: opts.precursor_mz_range,
-            }),
-            modifications: Some(Modifications {
-                fixed: opts.fixed_mods.to_vec(),
-                variable: opts.variable_mods.to_vec(),
-                max_variable_mods: opts.max_variable_mods,
-            }),
+            digestion,
+            modifications,
             context: Contexts {
-                ms: opts.ms_context.map(MsContextProvenance::from),
-                chrom: opts.chrom_context.map(str::to_string),
+                ms: prediction.ms_context.map(MsContextProvenance::from),
+                chrom: prediction.chrom_context.map(str::to_string),
             },
             fragments: FragmentPolicy {
-                min_intensity: opts.min_intensity,
-                max_fragments: opts.max_fragments,
+                min_intensity: prediction.min_intensity,
+                max_fragments: prediction.max_fragments,
             },
             decoys: DecoyPolicy {
-                enabled: opts.generate_decoys,
-                method: "pseudo-reverse",
-                seed: None,
+                enabled: request.decoys != Decoys::None,
+                method: request.decoys.method(),
+                seed: match request.decoys {
+                    Decoys::None | Decoys::PseudoReverse => None,
+                    Decoys::Shuffle { seed } => Some(seed),
+                },
                 protein_prefix: "DECOY_",
-                collision_policy: "skip_if_stripped_sequence_is_a_target",
+                collision_policy,
             },
         })
     }
@@ -399,25 +451,12 @@ impl Settings {
 /// is both embedded (mzSpecLib) and written beside the library (sidecar) rather than reassembled
 /// per format.
 pub(crate) fn resolve_provenance(
-    opts: &StreamOptions<'_>,
+    request: &LibraryRequest<'_>,
     output: Option<Output>,
     artifact: &Artifact,
     model_digest: &str,
 ) -> Result<LibraryProvenance> {
-    assemble_provenance(
-        Settings::resolve(opts, model_digest)?,
-        output,
-        artifact,
-        opts.chrom_context,
-    )
-}
-
-fn assemble_provenance(
-    settings: Settings,
-    output: Option<Output>,
-    artifact: &Artifact,
-    chrom_context: Option<&str>,
-) -> Result<LibraryProvenance> {
+    let settings = Settings::resolve(request, model_digest)?;
     let anchors = msspeculator_core::landmarks::check_retention_scale(artifact)?;
     Ok(LibraryProvenance {
         generator: Generator {
@@ -445,7 +484,7 @@ fn assemble_provenance(
                         .collect(),
                 },
             },
-            raw: chrom_context.map(|name| RawRetention {
+            raw: request.prediction.chrom_context.map(|name| RawRetention {
                 term: "MS:1000894|retention time",
                 unit: "minute",
                 chrom_context: name.to_string(),
@@ -453,43 +492,6 @@ fn assemble_provenance(
         },
         output,
     })
-}
-
-pub(crate) fn resolve_peptide_provenance(
-    opts: &crate::peptide_library::PeptideLibraryOptions<'_>,
-    output: Option<Output>,
-    artifact: &Artifact,
-    model_digest: &str,
-) -> Result<LibraryProvenance> {
-    let settings = Settings {
-        inputs: Inputs {
-            model: opts.model.spec(),
-            model_blake2b_256: model_digest.to_string(),
-            activation_override: None,
-            sequence: SequenceInput::Peptides {
-                path: opts.peptides.display().to_string(),
-                blake2b_256: msspeculator_core::digest_file(opts.peptides)?,
-            },
-        },
-        digestion: None,
-        modifications: None,
-        context: Contexts {
-            ms: opts.ms_context.map(MsContextProvenance::from),
-            chrom: None,
-        },
-        fragments: FragmentPolicy {
-            min_intensity: opts.min_intensity,
-            max_fragments: opts.max_fragments,
-        },
-        decoys: DecoyPolicy {
-            enabled: opts.generate_decoys,
-            method: opts.decoy_method.name(),
-            seed: Some(opts.decoy_seed),
-            protein_prefix: "DECOY_",
-            collision_policy: "retry_reverse_flanks_or_shuffle_then_skip_on_peptidoform_collision",
-        },
-    };
-    assemble_provenance(settings, output, artifact, None)
 }
 
 /// Flatten a provenance document into dotted `key -> value` pairs, dropping nulls.

@@ -46,18 +46,21 @@ The Python predictor writes long-format Parquet. Rust loads a versioned, self-co
 `.safetensors` artifact, groups equal-length precursors into batches, and runs bounded workers
 feeding a writer. Output order is unspecified. The writer emits DIA-NN TSV or mzSpecLib text, with
 optional gzip compression. CCS is converted to Bruker 1/K0 for library output.
-The optional decoy path pseudo-reverses internal residues, skips target-sequence collisions, and
-marks generated entries in both output formats.
+For a FASTA, the optional decoy path pseudo-reverses or shuffles internal residues, once per digested
+peptide, so its modified forms and charges share one order. A reversal that is a target is skipped. A
+shuffle that is a target or an earlier decoy is retried. The producer thread decides this, so the
+result does not depend on the worker count. Both output formats mark generated entries.
 
-The `msspeculator-inference` crate owns this FASTA path. Its `write_library` function accepts
-`LibraryOptions`, starts the producer and worker queues, and returns `LibraryStats`. The CLI passes
-parsed arguments to that function. Rust applications can use the same path without reimplementing
-thread management or invoking a process.
+The `msspeculator-inference` crate owns this path. Its `write_library` function accepts a
+`LibraryRequest`, whose source is a FASTA, a peptide TSV or peptides in memory, and returns
+`LibraryStats`. A FASTA runs the producer and worker queues; a list is predicted on the calling
+thread. The CLI passes parsed arguments to that function. Rust applications can use the same path
+without reimplementing thread management or invoking a process.
 
 An application that wants the rows rather than a file implements `LibrarySink` and calls
-`stream_library`, which takes the same options minus the output path and sidecar. The two entry
-points share one implementation, so a caller-supplied sink sees exactly what the bundled DIA-NN and
-mzSpecLib writers see.
+`stream_library`, which takes the same request and no output path. The two entry points share one
+implementation, so a caller-supplied sink sees exactly what the bundled DIA-NN and mzSpecLib writers
+see.
 
 Every precursor is validated and capped before serialization. TSV output includes a `config.json`
 sidecar. mzSpecLib stores the same resolved generation settings in its header.

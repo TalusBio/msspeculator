@@ -28,7 +28,8 @@ cargo run --manifest-path rust/Cargo.toml --release -p msspeculator-cli -- \
 ```
 
 Add `--decoys` for pseudo-reversed target-decoy entries. The CLI skips a decoy when its stripped
-sequence collides with a target sequence.
+sequence collides with a target sequence. `--decoy-method shuffle --decoy-seed 42` shuffles instead,
+and retries when a decoy equals a target or another decoy.
 
 For an isotope-labelled proteome, pass a global label as a modification rule. `--fixed-mod '<15N>'`
 labels every peptide; `--variable-mod '<15N>'` emits each peptide both unlabelled and labelled,
@@ -69,7 +70,7 @@ with the solvent in practice.
 cargo run --manifest-path rust/Cargo.toml --release -p msspeculator-cli -- \
   library --model builtin:small-v0 \
   --peptides peptides.tsv --out library.mzspeclib.txt \
-  --decoys --decoy-method pseudo-reverse --decoy-seed 42
+  --decoys --decoy-method pseudo-reverse
 ```
 
 Peptide TSV output must be mzSpecLib so decoy groups survive. `--decoys` generates decoys for
