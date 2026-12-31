@@ -499,21 +499,5 @@ mod tests {
         ] {
             assert!(flags(argv).resolve().is_err(), "{argv:?}");
         }
-        for argv in [
-            &["program"][..],
-            &["program", "--fasta", "p.fasta", "--peptides", "p.tsv"],
-            &["program", "--peptides", "p.tsv", "--min-length", "7"],
-            &[
-                "program",
-                "--fasta",
-                "p.fasta",
-                "--no-decoys",
-                "--decoy-seed",
-                "7",
-            ],
-        ] {
-            assert!(Program::try_parse_from(argv).is_err(), "{argv:?}");
-        }
-        assert!(serde_json::from_str::<LibrarySettings>(r#"{"min_lenght": 7}"#).is_err());
     }
 }

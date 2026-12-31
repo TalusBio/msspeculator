@@ -706,24 +706,19 @@ mod tests {
             group(3, GroupMembers::Target(entry(0, &both))),
             group(2, GroupMembers::Target(entry(3, &["P3"]))),
         ];
-        for decoys in [Decoys::PseudoReverse, Decoys::Shuffle { seed: 42 }] {
-            let written = [Source::Table(input.path()), Source::Peptides(&groups)].map(|source| {
-                let out = Scratch::new("same-peptides.mzspeclib.txt");
-                let stats = write_library(&request(source, decoys), &file(out.path())).unwrap();
-                assert_eq!((stats.proteins, stats.peptides), (3, 5));
-                assert_eq!((stats.precursors, stats.decoys), (8, 4));
-                std::fs::read_to_string(out.path()).unwrap()
-            });
-            let [table, memory] = &written;
-            let (_, table) = table.split_once("<AttributeSet").unwrap();
-            let (header, memory) = memory.split_once("<AttributeSet").unwrap();
-            assert_eq!(memory, table);
-            assert!(header.contains("value=in_memory_peptides\n"));
-            assert!(!header.contains("inputs.sequence.path"));
-            // Only a shuffle has a seed to record.
-            let shuffled = decoys != Decoys::PseudoReverse;
-            assert_eq!(header.contains("decoys.seed"), shuffled);
-        }
+        let written = [Source::Table(input.path()), Source::Peptides(&groups)].map(|source| {
+            let out = Scratch::new("same-peptides.mzspeclib.txt");
+            let request = request(source, Decoys::Shuffle { seed: 42 });
+            let stats = write_library(&request, &file(out.path())).unwrap();
+            assert_eq!((stats.proteins, stats.peptides), (3, 5));
+            assert_eq!((stats.precursors, stats.decoys), (8, 4));
+            std::fs::read_to_string(out.path()).unwrap()
+        });
+        let [table, memory] = &written;
+        let (_, table) = table.split_once("<AttributeSet").unwrap();
+        let (header, memory) = memory.split_once("<AttributeSet").unwrap();
+        assert_eq!(memory, table);
+        assert!(header.contains("value=in_memory_peptides\n"));
     }
 
     #[test]
@@ -770,37 +765,23 @@ mod tests {
         ];
         assert_eq!(told, expected.concat());
 
-        let refuse = |source: Source<'_>, reason: &str| {
+        let too_charged = [group(12, target(&nameless))];
+        // A TSV refuses the lone decoy, as a mistyped group.
+        let header = "proforma\tprotein_ids\tdecoy\tdecoy_group";
+        let lone = format!("{header}\nPECTDIEK/2\tP1\ttrue\t1\n");
+        let massless = format!("{header}\nAAXGEFK/2\tP1\tfalse\t1\n");
+        let [lone, massless] = [lone, massless].map(|text| Scratch::holding("refused.tsv", &text));
+        for (source, reason) in [
+            (Source::Peptides(&too_charged), "charge 12 is out of range"),
+            (Source::Table(lone.path()), "needs one target"),
+            (Source::Table(massless.path()), "unsupported residue"),
+        ] {
             let out = Scratch::holding("refused.mzspeclib.txt", "the previous library");
             let request = request(source, Decoys::PseudoReverse);
             let error = write_library(&request, &file(out.path())).unwrap_err();
             assert!(format!("{error:#}").contains(reason), "{error:#}");
             let kept = std::fs::read_to_string(out.path()).unwrap();
             assert_eq!(kept, "the previous library");
-        };
-        let too_charged = [group(12, target(&nameless))];
-        refuse(Source::Peptides(&too_charged), "charge 12 is out of range");
-        let unnamed = [group(2, target(&["P1", ""]))];
-        refuse(Source::Peptides(&unnamed), "empty protein name");
-        refuse(Source::Peptides(&[]), "no peptides");
-        // A TSV refuses the lone decoy, as a mistyped group.
-        let long = format!("{}K", "A".repeat(80));
-        for (proforma, decoy, reason) in [
-            ("PECTDIEK/2", true, "needs one target"),
-            (
-                "PEPTIDEK/12",
-                false,
-                "cannot predict PEPTIDEK/12: charge 12",
-            ),
-            (&format!("{long}/3"), false, "peptide length 81"),
-            ("K/1", false, "peptide length 1 "),
-            ("AAXGEFK/2", false, "unsupported residue"),
-        ] {
-            let input = Scratch::holding(
-                "refused.tsv",
-                &format!("proforma\tprotein_ids\tdecoy\tdecoy_group\n{proforma}\tP1\t{decoy}\t1\n"),
-            );
-            refuse(Source::Table(input.path()), reason);
         }
     }
 

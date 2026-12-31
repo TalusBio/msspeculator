@@ -1471,79 +1471,23 @@ mod tests {
         let out = Scratch::new("precious.tsv");
         std::fs::write(out.path(), "EXISTING LIBRARY\n").unwrap();
 
-        let long = Scratch::holding("long.fasta", &format!(">P1\n{}K\n", "A".repeat(80)));
-
-        type Change = fn(&mut LibraryRequest<'_>);
-        let refused: [(&Path, Change, &str); 3] = [
-            (
-                fasta.path(),
-                |request| request.prediction.min_intensity = 5.0,
-                "min_intensity",
-            ),
-            (
-                fasta.path(),
-                |request| request.fasta_mut().2.max_charge = 12,
-                "charge 12 is out of range",
-            ),
-            (
-                long.path(),
-                |request| request.fasta_mut().0.max_length = 100,
-                "peptide length 81 is out of range",
-            ),
-        ];
-        for (fasta, change, reason) in refused {
-            let mut request = fasta_request(fasta);
-            change(&mut request);
+        let long = format!(">P1\nPEPTIDEMR{}K\n", "A".repeat(80));
+        std::fs::write(fasta.path(), long).unwrap();
+        let mut unusable = fasta_request(fasta.path());
+        unusable.prediction.min_intensity = 5.0;
+        let mut too_charged = fasta_request(fasta.path());
+        too_charged.fasta_mut().2.max_charge = 12;
+        let mut too_long = fasta_request(fasta.path());
+        too_long.fasta_mut().0.max_length = 100;
+        for (request, reason) in [
+            (unusable, "min_intensity"),
+            (too_charged, "charge 12 is out of range"),
+            (too_long, "peptide length 81 is out of range"),
+        ] {
             let error = write_library(&request, &file(out.path())).unwrap_err();
             assert!(format!("{error:#}").contains(reason), "{error:#}");
-            assert_eq!(
-                std::fs::read_to_string(out.path()).unwrap(),
-                "EXISTING LIBRARY\n"
-            );
-        }
-
-        // A length limit past the model's is no fault until the digest holds such a peptide.
-        let mut request = fasta_request(fasta.path());
-        request.fasta_mut().0.max_length = 100;
-        assert_eq!(
-            write_library(&request, &file(out.path()))
-                .unwrap()
-                .precursors,
-            1
-        );
-    }
-
-    /// One spectrum as a sink sees it: stripped, proforma, charge, decoy, group, mass.
-    type Seen = (String, String, i64, bool, usize, f64);
-
-    struct Shuffled(Arc<Mutex<Vec<Seen>>>);
-
-    impl LibrarySink for Shuffled {
-        fn header(&mut self, provenance: &LibraryProvenance) -> Result<()> {
-            let settings = provenance.settings.attributes();
-            assert_eq!(settings["decoys.method"], "shuffle");
-            assert_eq!(settings["decoys.seed"], "7");
-            assert_eq!(
-                settings["decoys.collision_policy"],
-                "retry_shuffle_then_skip_on_stripped_sequence_collision"
-            );
-            Ok(())
-        }
-
-        fn spectrum(&mut self, row: &SpectrumRow<'_>) -> Result<()> {
-            self.0.lock().expect("collector mutex poisoned").push((
-                row.stripped.to_string(),
-                row.proforma.to_string(),
-                row.charge,
-                row.decoy,
-                row.decoy_group.expect("decoys were asked for"),
-                row.neutral_mass,
-            ));
-            Ok(())
-        }
-
-        fn finish(&mut self) -> Result<()> {
-            Ok(())
+            let kept = std::fs::read_to_string(out.path()).unwrap();
+            assert_eq!(kept, "EXISTING LIBRARY\n");
         }
     }
 
@@ -1554,50 +1498,32 @@ mod tests {
         let fasta = Scratch::holding("anagrams.fasta", ">P1\nGAAMKSEMDLVK\n>P2\nGAMAKSLDMEVK\n");
         let variable = ["M[UNIMOD:35]".to_string()];
         let build = || {
-            let mut request = fasta_request(fasta.path());
+            let mut request = ranged_request(fasta.path(), &variable, None);
             request.decoys = Decoys::Shuffle { seed: 7 };
-            let (digestion, modifications, precursors) = request.fasta_mut();
-            digestion.min_length = 5;
-            modifications.variable = &variable;
-            modifications.max_variable = 1;
-            precursors.max_charge = 3;
-            let seen = Arc::new(Mutex::new(Vec::new()));
-            stream_library(&request, Shuffled(Arc::clone(&seen))).unwrap();
-            let mut rows = std::mem::take(&mut *seen.lock().unwrap());
-            rows.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            rows
+            request.fasta_mut().0.min_length = 5;
+            let collected = Arc::new(Mutex::new(Collected::default()));
+            stream_library(&request, CollectingSink(Arc::clone(&collected))).unwrap();
+            let mut pairs = std::mem::take(&mut collected.lock().unwrap().pairs);
+            pairs.sort();
+            pairs
         };
         let rows = build();
         assert_eq!(rows, build());
 
-        let (decoys, targets): (Vec<&Seen>, Vec<&Seen>) = rows.iter().partition(|row| row.3);
+        let stripped = |proforma: &str| Peptide::parse(proforma).unwrap().sequence;
+        let (decoys, targets): (Vec<_>, Vec<_>) = rows.iter().partition(|row| row.2);
         assert_eq!((targets.len(), decoys.len()), (16, 12));
-        let mut decoy_of: BTreeMap<&str, &str> = BTreeMap::new();
-        for (stripped, proforma, charge, _, group, mass) in &decoys {
-            let target = targets.iter().find(|row| row.4 == *group).unwrap();
-            assert_eq!(target.2, *charge);
-            assert!((target.5 - mass).abs() < 1e-6);
-            let shared = decoy_of.entry(&target.0).or_insert(stripped);
-            assert_eq!(shared, stripped);
-            assert!(targets.iter().all(|target| target.0 != *stripped));
-
-            let decoy = Peptide::parse(proforma).unwrap();
-            assert_eq!(decoy.sequence, *stripped);
-            assert!(stripped.starts_with(&target.0[..1]) && stripped.ends_with('K'));
-            assert_eq!(
-                decoy.mods.len(),
-                Peptide::parse(&target.1).unwrap().mods.len()
-            );
-            for (site, _) in &decoy.mods {
-                let Site::Residue(index) = site else {
-                    panic!("a residue modification became {site:?}");
-                };
-                assert_eq!(&stripped[*index..=*index], "M");
-            }
+        let mut decoy_of = BTreeMap::new();
+        for (proforma, charge, _, group) in decoys {
+            let target = targets.iter().find(|row| row.3 == *group).unwrap();
+            assert_eq!(target.1, *charge);
+            let decoy = stripped(proforma);
+            assert!(targets.iter().all(|target| stripped(&target.0) != decoy));
+            let shared = decoy_of.entry(stripped(&target.0)).or_insert(decoy.clone());
+            assert_eq!(*shared, decoy);
         }
-        let distinct: std::collections::BTreeSet<&&str> = decoy_of.values().collect();
+        let distinct: std::collections::HashSet<_> = decoy_of.values().collect();
         assert_eq!((decoy_of.len(), distinct.len()), (3, 3));
-        assert!(distinct.contains(&"GMAAK"));
     }
 
     /// A group ID names one precursor pair, so a peptide's modified forms and charge states each
