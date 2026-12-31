@@ -544,6 +544,30 @@ def test_mzspeclib_reports_both_retention_quantities_under_a_chrom_context(artif
     assert [error.message for error in chain.error_log] == []
 
 
+def test_a_peptide_table_takes_the_overrides_a_fasta_takes(artifact, tmp_path):
+    overrides = ("--chrom-context", "dsA", "--activation", "relu")
+    from_fasta = _mzspeclib_library(artifact["path"], tmp_path, "fasta.mzspeclib.txt", overrides)
+    plain = _mzspeclib_library(artifact["path"], tmp_path, "plain.mzspeclib.txt")
+
+    table = tmp_path / "peptides.tsv"
+    forms = ("PEPTIDEM", "PEPTIDEM[UNIMOD:35]")
+    rows = [f"{form}/{charge}\tprotein_one\n" for form in forms for charge in (2, 3)]
+    table.write_text("proforma\tprotein_ids\n" + "".join(rows))
+    from_table = tmp_path / "table.mzspeclib.txt"
+    command = [_binary(), "library", "--model", str(artifact["path"]), "--max-fragments", "4"]
+    command += ["--peptides", str(table), "--out", str(from_table), *overrides]
+    r = subprocess.run(command, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+
+    def predicted(library):
+        """Every peak and retention time, whatever the order of the spectra."""
+        lines = library.read_text().splitlines()
+        return sorted(line for line in lines if "\t" in line or "retention time=" in line)
+
+    assert predicted(from_table) == predicted(from_fasta)
+    assert predicted(from_table) != predicted(plain)
+
+
 def test_the_binary_predicts_with_no_model_argument():
     """A fresh build has to be able to predict, which is the point of bundling the weights.
 

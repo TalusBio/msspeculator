@@ -518,11 +518,6 @@ fn run_library(args: LibraryArgs) -> Result<()> {
     let default_fixed = ["C[UNIMOD:4]".to_string()];
     let default_variable = ["M[UNIMOD:35]".to_string()];
     let source = if let Some(peptides) = &args.peptides {
-        if args.artifact.activation.is_some() || args.context.chrom_context.is_some() {
-            bail!(
-                "peptide TSV builds do not support activation or chromatography context overrides"
-            );
-        }
         Source::Table(peptides)
     } else {
         let mz_range = match (args.min_precursor_mz, args.max_precursor_mz) {
@@ -571,6 +566,9 @@ fn run_library(args: LibraryArgs) -> Result<()> {
             seed: args.decoy_seed.unwrap_or(42),
         },
     };
+    if args.decoy_seed.is_some() && !matches!(decoys, Decoys::Shuffle { seed: _ }) {
+        bail!("--decoy-seed needs --decoys --decoy-method shuffle");
+    }
     let ms_context = args.context.ms_context();
     let stats = write_library(
         &LibraryRequest {

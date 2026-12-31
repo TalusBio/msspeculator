@@ -780,8 +780,7 @@ fn queue_pending(
 ///
 /// # Errors
 ///
-/// Input the model cannot take, or that the source's rules refuse, is reported before the sink is
-/// first called.
+/// A length or charge the model cannot take is reported before the sink is first called.
 pub fn stream_library(
     request: &LibraryRequest<'_>,
     sink: impl LibrarySink + 'static,
