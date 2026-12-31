@@ -143,11 +143,10 @@ fn run() -> anyhow::Result<()> {
 ```
 
 The output suffix chooses the writer. `.mzspeclib.txt` and `.mzspeclib` select mzSpecLib text;
-other suffixes select DIA-NN TSV, which only a FASTA build can write. Add `.gz` to compress either stream.
-A FASTA build writes in no
-specified order because workers finish independently. The writer validates and caps
-each precursor before serialization. The generated provenance records the package version and
-source commit, along with the resolved model, source, and settings.
+other suffixes select DIA-NN TSV, which only a FASTA build can write. Add `.gz` to compress either
+stream. Spectra come in no specified order because workers finish independently. The writer validates
+and caps each precursor before serialization. The generated provenance records the package version
+and source commit, along with the resolved model, source, and settings.
 
 A length or charge outside the model's range is refused before the output is touched. To ask about
 one peptide first, load the model and call `artifact.meta.config.check_precursor(&peptide, charge)`.
@@ -322,15 +321,14 @@ accession` line per member, which is the form a reader can take apart again.
 format's spelling of them: DIA-NN's writer renders `PEPC(UniMod:4)IDER`, mzSpecLib uses the
 ProForma string in `proforma`.
 
-Set `decoys: Decoys::PseudoReverse` to add pseudo-reversed decoys to a FASTA build. Internal
-residues are reversed while the first and last residues stay fixed, so `PEPTIDEK` becomes
-`PEDITPEK`. A decoy is skipped when that stripped sequence is already a target; two decoys cannot
-collide with each other, because reversing twice returns the original and the map is therefore
-injective.
+Set `decoys: Decoys::PseudoReverse` to add pseudo-reversed decoys. Internal residues are reversed
+while the first and last residues stay fixed, so `PEPTIDEK` becomes `PEDITPEK`. A decoy is skipped
+when that stripped sequence is already a target; two decoys cannot collide with each other, because
+reversing twice returns the original and the map is therefore injective.
 
 `Decoys::Shuffle { seed }` shuffles the internal residues instead. All modified forms and charges of
 a peptide share one order. A shuffle that equals a target or an earlier decoy is retried, up to 32
-times; then the target stays without a decoy and the build prints how many were skipped.
+times; then the target stays without a decoy. The build prints how many decoys were skipped.
 
 DIA-NN rows use `Decoy=1` and a `DECOY_` protein prefix. mzSpecLib entries claim a `Decoy` spectrum
 attribute set and use the PSI-MS [`unnatural peptidoform decoy spectrum`](https://github.com/HUPO-PSI/psi-ms-CV/blob/master/psi-ms.obo)
@@ -399,9 +397,10 @@ A `DecoyGroup` is a target, a target with its decoy, or a decoy alone, at one ch
 numbered from 1 in the order given, and that number is `SpectrumRow.decoy_group`. A TSV refuses a
 decoy whose group has no target, because there it means a mistyped group ID.
 
-`decoys` adds a decoy to each group that holds only a target. When the reversed peptide is already
-in the list, fewer residues are reversed; a target with no unique reversal gets no decoy.
-`Decoys::Shuffle` tries other orders from its seed instead.
+`decoys` adds a decoy to each group that holds only a target, by the same rule as in a FASTA build. A
+supplied decoy keeps its sequence for its own target: that target's other charges and modified forms
+may get the same sequence, other targets may not. No peptidoform is written twice at one charge, so a
+generated decoy that is already listed is skipped.
 
 `proteins` takes anything that iterates by reference over strings, such as an array, a
 `Vec<String>`, or the application's own table; see `ProteinNames`. The names are only copied into

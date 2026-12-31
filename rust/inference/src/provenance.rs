@@ -360,7 +360,14 @@ impl Settings {
             let digest = msspeculator_core::digest_file(path)?;
             Ok((path.display().to_string(), digest))
         };
-        let list_collisions = "retry_reverse_flanks_or_shuffle_then_skip_on_peptidoform_collision";
+        let list_collisions = match request.decoys {
+            Decoys::None | Decoys::PseudoReverse => {
+                "skip_if_stripped_sequence_is_a_target_or_conflicts_with_a_supplied_decoy"
+            }
+            Decoys::Shuffle { seed: _ } => {
+                "retry_shuffle_then_skip_on_stripped_sequence_collision_or_supplied_precursor"
+            }
+        };
         let (sequence, digestion, modifications, collision_policy) = match &request.source {
             Source::Fasta {
                 path,

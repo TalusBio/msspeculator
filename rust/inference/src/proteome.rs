@@ -10,7 +10,6 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 
@@ -47,9 +46,6 @@ impl std::fmt::Display for FastaId<'_> {
 }
 
 /// The stripped residues of one spectrum's peptide.
-///
-/// A view rather than a sequence of its own. It can read the interior backwards with the termini
-/// pinned, so asking whether a reversal is a target needs no allocation.
 ///
 /// Residues are ASCII by construction, so the iterator yields bytes.
 #[derive(Clone, Copy)]
@@ -206,7 +202,7 @@ impl<'a> ProteinGroup<'a> {
 /// `u32` rather than `usize`, which halves the table and caps a run at four billion residues:
 /// about four hundred times the human proteome, and checked rather than wrapped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Span {
+pub(crate) struct Span {
     start: u32,
     end: u32,
 }
@@ -215,8 +211,6 @@ struct Span {
 struct Proteome {
     /// All residues concatenated, uppercased, with no separators between proteins.
     residues: String,
-    /// One entry per distinct identifier, in the order the FASTA first listed it.
-    accessions: Vec<String>,
 }
 
 impl Proteome {
@@ -225,18 +219,91 @@ impl Proteome {
     }
 }
 
+/// Protein names, each held once, and the lists of them peptides refer to.
+#[derive(Default)]
+pub(crate) struct ProteinTable {
+    names: Vec<String>,
+    /// Every peptide's protein indices, concatenated: one allocation, not one per peptide.
+    memberships: Vec<u32>,
+}
+
+impl ProteinTable {
+    pub(crate) fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    /// The names of the list at `span`.
+    pub(crate) fn at(&self, span: Span) -> Proteins<'_> {
+        Proteins { table: self, span }
+    }
+}
+
+/// One peptide's proteins in a shared table.
+#[derive(Clone, Copy)]
+pub(crate) struct Proteins<'a> {
+    table: &'a ProteinTable,
+    span: Span,
+}
+
+impl ProteinNames for Proteins<'_> {
+    fn each(&self, visit: &mut dyn FnMut(&str)) {
+        for &member in &self.table.memberships[self.span.start as usize..self.span.end as usize] {
+            visit(&self.table.names[member as usize]);
+        }
+    }
+}
+
+/// A [`ProteinTable`] being filled, one index per distinct name.
+#[derive(Default)]
+pub(crate) struct ProteinIndex {
+    table: ProteinTable,
+    by_name: HashMap<String, u32>,
+}
+
+impl ProteinIndex {
+    fn index(&mut self, name: &str) -> Result<u32> {
+        if let Some(&protein) = self.by_name.get(name) {
+            return Ok(protein);
+        }
+        let protein = u32::try_from(self.table.names.len()).map_err(|_| too_many_proteins())?;
+        self.by_name.insert(name.to_string(), protein);
+        self.table.names.push(name.to_string());
+        Ok(protein)
+    }
+
+    /// Add one peptide's list of names.
+    pub(crate) fn list(&mut self, names: &dyn ProteinNames) -> Result<Span> {
+        let position = |table: &ProteinTable| {
+            u32::try_from(table.memberships.len()).map_err(|_| too_many_proteins())
+        };
+        let start = position(&self.table)?;
+        let mut added = Ok(());
+        names.each(&mut |name| {
+            if added.is_ok() {
+                added = self
+                    .index(name)
+                    .map(|protein| self.table.memberships.push(protein));
+            }
+        });
+        added?;
+        let end = position(&self.table)?;
+        Ok(Span { start, end })
+    }
+
+    pub(crate) fn finish(self) -> ProteinTable {
+        self.table
+    }
+}
+
 /// One distinct peptide sequence and the proteins it came from.
 struct DigestedPeptide {
     /// Where the residues are, in [`Proteome::residues`].
     residues: Span,
-    /// Where this peptide's protein indices are, in [`Digest::memberships`].
+    /// Where this peptide's protein indices are, in [`ProteinTable::memberships`].
     proteins: Span,
 }
 
 /// A FASTA and its tryptic digest.
-///
-/// Held behind an `Arc` so a [`PeptideRef`] handed to the enumeration loop is twelve bytes and an
-/// atomic increment rather than a copy of the peptide and its protein names.
 pub(crate) struct Digest {
     proteome: Proteome,
     /// FASTA records read, which a repeated identifier makes larger than the identifier table.
@@ -244,9 +311,7 @@ pub(crate) struct Digest {
     /// One entry per distinct peptide sequence, ordered by residues. The order is what makes a
     /// rerun assign the same decoy pair ids to the same peptides.
     peptides: Vec<DigestedPeptide>,
-    /// Every peptide's protein indices, concatenated. One allocation rather than one `Vec` per
-    /// peptide, which at eight million peptides is eight million allocations holding four bytes.
-    memberships: Vec<u32>,
+    proteins: ProteinTable,
 }
 
 impl Digest {
@@ -296,7 +361,7 @@ impl Digest {
                     .context("empty FASTA header")?
                     .to_string();
                 if let Some(previous) = id.replace(accession) {
-                    builder.protein(previous, &seq)?;
+                    builder.protein(&previous, &seq)?;
                     seq.clear();
                     reporter.at(Phase::Digesting, consumed, total);
                 }
@@ -312,7 +377,7 @@ impl Digest {
             }
         }
         if let Some(id) = id {
-            builder.protein(id, &seq)?;
+            builder.protein(&id, &seq)?;
         }
         let digest = builder.finish(path)?;
         reporter.at(Phase::Digesting, total, total);
@@ -323,8 +388,19 @@ impl Digest {
         self.records
     }
 
-    pub(crate) fn peptides(&self) -> usize {
+    /// Distinct peptide sequences.
+    pub(crate) fn len(&self) -> usize {
         self.peptides.len()
+    }
+
+    /// Every peptide sequence and its proteins, ordered by sequence.
+    pub(crate) fn peptides(&self) -> impl Iterator<Item = (&str, Proteins<'_>)> {
+        self.peptides.iter().map(|peptide| {
+            (
+                self.proteome.slice(peptide.residues),
+                self.proteins.at(peptide.proteins),
+            )
+        })
     }
 
     /// The longest peptide, or `None` for a digest that produced none.
@@ -334,64 +410,11 @@ impl Digest {
         Some(self.proteome.slice(longest.residues))
     }
 
-    fn residues_at(&self, index: usize) -> &str {
-        self.proteome.slice(self.peptides[index].residues)
-    }
-
     /// Whether the digest produced this exact sequence.
-    ///
-    /// Binary search over the sorted peptide table rather than a set built from it: the decoy
-    /// check asks this once per peptide, and a `BTreeSet<String>` built to answer it would be a
-    /// second copy of every peptide in the run. Compared residue by residue, so a caller asking
-    /// about a reversed reading never has to materialize it.
-    pub(crate) fn contains(&self, residues: Residues<'_>) -> bool {
+    pub(crate) fn contains(&self, sequence: &str) -> bool {
         self.peptides
-            .binary_search_by(|peptide| {
-                self.proteome
-                    .slice(peptide.residues)
-                    .bytes()
-                    .cmp(residues.iter())
-            })
+            .binary_search_by(|peptide| self.proteome.slice(peptide.residues).cmp(sequence))
             .is_ok()
-    }
-}
-
-/// Every peptide in a digest, each as a handle into the shared blob.
-pub(crate) fn peptides(digest: &Arc<Digest>) -> impl Iterator<Item = PeptideRef> + '_ {
-    (0..digest.peptides()).map(|index| PeptideRef {
-        digest: Arc::clone(digest),
-        index: index as u32,
-    })
-}
-
-/// One digested peptide, as a location in a shared [`Digest`] rather than a copy of it.
-#[derive(Clone)]
-pub(crate) struct PeptideRef {
-    digest: Arc<Digest>,
-    index: u32,
-}
-
-impl PeptideRef {
-    pub(crate) fn residues(&self) -> &str {
-        self.digest.residues_at(self.index as usize)
-    }
-
-    /// The proteins this peptide came from, borrowed from the digest.
-    ///
-    /// `decoy` picks the spelling rather than the membership: a decoy is the reversal of this
-    /// peptide, so it belongs to the same proteins and differs only in carrying the prefix.
-    pub(crate) fn proteins(&self, decoy: bool) -> ProteinGroup<'_> {
-        ProteinGroup::new(self, decoy)
-    }
-}
-
-/// Walks the shared table, so naming a peptide's proteins allocates nothing.
-impl ProteinNames for PeptideRef {
-    fn each(&self, visit: &mut dyn FnMut(&str)) {
-        let span = self.digest.peptides[self.index as usize].proteins;
-        for &member in &self.digest.memberships[span.start as usize..span.end as usize] {
-            visit(&self.digest.proteome.accessions[member as usize]);
-        }
     }
 }
 
@@ -402,12 +425,9 @@ struct Builder<'a> {
     /// Every tryptic peptide the digest found, with the protein it came from, before grouping.
     /// Duplicates are expected: grouping them is what discovers a shared peptide.
     found: Vec<(Span, u32)>,
-    /// Identifier to its index, so one identifier is one entry in the table however many records
-    /// carry it. Without this a FASTA listing a protein twice under one name puts that name in a
-    /// group twice, and a search engine counting protein evidence double-counts it.
-    by_identifier: HashMap<String, u32>,
-    /// Records read, which is not `accessions.len()` once a FASTA repeats an identifier. Reported
-    /// as the protein count because it is what the file contained.
+    /// One entry per identifier, so a FASTA that repeats one does not list it twice for a peptide.
+    proteins: ProteinIndex,
+    /// Records read, repeated identifiers included.
     records: usize,
 }
 
@@ -417,19 +437,18 @@ impl<'a> Builder<'a> {
             rules,
             proteome: Proteome {
                 residues: String::new(),
-                accessions: Vec::new(),
             },
             found: Vec::new(),
-            by_identifier: HashMap::new(),
+            proteins: ProteinIndex::default(),
             records: 0,
         }
     }
 
-    fn protein(&mut self, accession: String, sequence: &str) -> Result<()> {
+    fn protein(&mut self, accession: &str, sequence: &str) -> Result<()> {
         let start = u32::try_from(self.proteome.residues.len()).map_err(|_| too_many_residues())?;
         self.proteome.residues.push_str(sequence);
         let end = u32::try_from(self.proteome.residues.len()).map_err(|_| too_many_residues())?;
-        let protein = self.identifier(accession)?;
+        let protein = self.proteins.index(accession)?;
         self.records += 1;
         for peptide in tryptic_spans(
             &self.proteome.residues[start as usize..end as usize],
@@ -441,18 +460,6 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    /// The table index for one identifier, assigning it on first sight.
-    fn identifier(&mut self, accession: String) -> Result<u32> {
-        if let Some(&protein) = self.by_identifier.get(&accession) {
-            return Ok(protein);
-        }
-        let protein =
-            u32::try_from(self.proteome.accessions.len()).map_err(|_| too_many_proteins())?;
-        self.by_identifier.insert(accession.clone(), protein);
-        self.proteome.accessions.push(accession);
-        Ok(protein)
-    }
-
     /// Group the found peptides by their residues, which is what discovers that one peptide came
     /// from several proteins.
     fn finish(mut self, path: &Path) -> Result<Digest> {
@@ -461,17 +468,21 @@ impl<'a> Builder<'a> {
         }
         let proteome = self.proteome;
         let records = self.records;
+        let ProteinTable {
+            names,
+            mut memberships,
+        } = self.proteins.finish();
         // Ordered by residues, then by identifier text rather than by table index, so a group
         // reads alphabetically however the FASTA happened to list its records. The identifier
         // comparison only runs when two peptides are the same, which is rare.
         self.found.sort_unstable_by(|a, b| {
-            proteome.slice(a.0).cmp(proteome.slice(b.0)).then_with(|| {
-                proteome.accessions[a.1 as usize].cmp(&proteome.accessions[b.1 as usize])
-            })
+            proteome
+                .slice(a.0)
+                .cmp(proteome.slice(b.0))
+                .then_with(|| names[a.1 as usize].cmp(&names[b.1 as usize]))
         });
 
         let mut peptides = Vec::new();
-        let mut memberships: Vec<u32> = Vec::new();
         for (span, protein) in self.found {
             let residues = proteome.slice(span);
             let same_peptide = peptides
@@ -502,7 +513,7 @@ impl<'a> Builder<'a> {
             proteome,
             records,
             peptides,
-            memberships,
+            proteins: ProteinTable { names, memberships },
         })
     }
 }
@@ -516,8 +527,7 @@ fn too_many_residues() -> anyhow::Error {
 
 fn too_many_proteins() -> anyhow::Error {
     anyhow::anyhow!(
-        "FASTA holds more than {} distinct protein identifiers, which is more than this digest \
-         can address",
+        "the input lists more than {} proteins, which is more than one library can address",
         u32::MAX
     )
 }
@@ -569,9 +579,9 @@ mod tests {
         }
     }
 
-    fn digest(contents: &str, rules: Digestion) -> Arc<Digest> {
+    fn digest(contents: &str, rules: Digestion) -> Digest {
         let scratch = Scratch::holding("digest.fasta", contents);
-        Arc::new(Digest::read(scratch.path(), &rules, &Reporter::new(None)).unwrap())
+        Digest::read(scratch.path(), &rules, &Reporter::new(None)).unwrap()
     }
 
     /// `unwrap_err` would need `Digest: Debug`, and a `Debug` that prints a whole proteome is a
@@ -579,20 +589,21 @@ mod tests {
     fn read_err(path: &Path) -> anyhow::Error {
         match Digest::read(path, &rules(0, 5, 30), &Reporter::new(None)) {
             Err(error) => error,
-            Ok(digest) => panic!("expected a refusal, got {} peptides", digest.peptides()),
+            Ok(digest) => panic!("expected a refusal, got {} peptides", digest.len()),
         }
     }
 
-    fn group(peptide: &PeptideRef, decoy: bool) -> Vec<String> {
+    /// The proteins of one digested peptide, as a target or as a decoy names them.
+    fn group(digest: &Digest, sequence: &str, decoy: bool) -> Vec<String> {
+        let mut peptides = digest.peptides();
+        let (_, proteins) = peptides.find(|(found, _)| *found == sequence).unwrap();
         let mut names = Vec::new();
-        peptide
-            .proteins(decoy)
-            .each(|id| names.push(id.to_string()));
+        ProteinGroup::new(&proteins, decoy).each(|id| names.push(id.to_string()));
         names
     }
 
-    fn sequences(digest: &Arc<Digest>) -> Vec<String> {
-        peptides(digest).map(|p| p.residues().to_string()).collect()
+    fn sequences(digest: &Digest) -> Vec<&str> {
+        digest.peptides().map(|(sequence, _)| sequence).collect()
     }
 
     #[test]
@@ -611,17 +622,15 @@ mod tests {
             ">first d\nSAMPLEPEPTIDEKLNQAEDNTER\n>second d\nSAMPLEPEPTIDEKMTHEDTAILR\n",
             rules(0, 5, 30),
         );
-        let shared = peptides(&digest)
-            .find(|p| p.residues() == "SAMPLEPEPTIDEK")
-            .expect("shared peptide missing");
-        assert_eq!(group(&shared, false), ["first", "second"]);
+        let shared = "SAMPLEPEPTIDEK";
+        assert_eq!(group(&digest, shared, false), ["first", "second"]);
         // A decoy belongs to the same proteins and differs only in the prefix, which is applied
         // per member rather than to a joined string.
-        assert_eq!(group(&shared, true), ["DECOY_first", "DECOY_second"]);
-        let unique = peptides(&digest)
-            .find(|p| p.residues() == "LNQAEDNTER")
-            .expect("unique peptide missing");
-        assert_eq!(group(&unique, false), ["first"]);
+        assert_eq!(
+            group(&digest, shared, true),
+            ["DECOY_first", "DECOY_second"]
+        );
+        assert_eq!(group(&digest, "LNQAEDNTER", false), ["first"]);
     }
 
     /// A self-concatenated database, or one carrying a protein under a name it already used, must
@@ -635,10 +644,7 @@ mod tests {
         );
         // Three records, two distinct identifiers.
         assert_eq!(digest.proteins(), 3);
-        let shared = peptides(&digest)
-            .find(|p| p.residues() == "PEPTIDEK")
-            .unwrap();
-        assert_eq!(group(&shared, false), ["bbb", "dup"]);
+        assert_eq!(group(&digest, "PEPTIDEK", false), ["bbb", "dup"]);
     }
 
     /// Alphabetical, not FASTA order, so a regenerated library does not diff against an older one
@@ -649,10 +655,7 @@ mod tests {
             ">zzz d\nPEPTIDEKQQQQQR\n>aaa d\nPEPTIDEKWWWWWR\n",
             rules(0, 5, 30),
         );
-        let shared = peptides(&digest)
-            .find(|p| p.residues() == "PEPTIDEK")
-            .unwrap();
-        assert_eq!(group(&shared, false), ["aaa", "zzz"]);
+        assert_eq!(group(&digest, "PEPTIDEK", false), ["aaa", "zzz"]);
     }
 
     #[test]
@@ -677,28 +680,9 @@ mod tests {
     #[test]
     fn a_sequence_that_was_never_digested_is_not_reported_as_a_target() {
         let digest = digest(">p d\nPEPTIDEKSAMPLER\n", rules(0, 5, 30));
-        assert!(digest.contains(Residues::target("PEPTIDEK")));
-        assert!(!digest.contains(Residues::target("PEPTIDE")));
-        // The question the decoy path actually asks, answered without the reversal being built.
-        assert!(!digest.contains(Residues::pseudo_reversed("PEPTIDEK")));
-        assert!(digest.contains(Residues::pseudo_reversed("PEDITPEK")));
-    }
-
-    /// The property `run_library`'s decoy check rests on; see the comment there.
-    #[test]
-    fn pseudo_reverse_is_an_involution() {
-        let reverse = |s: &str| Residues::pseudo_reversed(s).to_string();
-        for sequence in [
-            "PEPTIDEK",
-            "AK",
-            "K",
-            "",
-            "AAK",
-            "PEPTIDERPEPTIDEK",
-            "MCMCMCMR",
-        ] {
-            assert_eq!(reverse(&reverse(sequence)), sequence, "{sequence}");
-        }
+        assert!(digest.contains("PEPTIDEK"));
+        assert!(!digest.contains("PEPTIDE"));
+        assert!(!digest.contains("PEDITPEK"));
     }
 
     #[test]

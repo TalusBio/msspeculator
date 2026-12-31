@@ -78,16 +78,13 @@ pub struct PrecursorRules {
 
 /// The decoys to add for targets that came without one.
 ///
-/// Internal residues move and take their modifications along; the first and last stay. A target
-/// whose every candidate is taken keeps its group and has no decoy.
-///
-/// In a FASTA build all modified forms and charges of a peptide share one order, and a decoy's
-/// stripped sequence is never a target's or another decoy's. In a list each entry gets its own
-/// order, and what must be new is the peptidoform.
+/// Internal residues move and take their modifications along; the first and last stay. All modified
+/// forms and charges of a target sequence share one order. The sequence of a decoy is never that of
+/// a target or of another target's decoy; a target left without one keeps its group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decoys {
     None,
-    /// The interior read backwards. When that is taken, a list tries reversing fewer residues.
+    /// The interior read backwards.
     PseudoReverse,
     /// A random order, the same for the same seed and input. Up to 32 are tried.
     Shuffle {

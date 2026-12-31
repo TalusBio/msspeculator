@@ -75,10 +75,10 @@ cargo run --manifest-path rust/Cargo.toml --release -p msspeculator-cli -- \
 
 Peptide TSV output must be mzSpecLib so decoy groups survive. `--decoys` generates decoys for
 targets without supplied decoys; omit it to keep only the supplied rows. Use
-`--decoy-method shuffle` for seeded shuffling. Pseudo-reverse tries successively shorter interior
-spans if a candidate matches a target; shuffle retries with the chosen seed. If no candidate is
-distinct, the builder warns and keeps the target unpaired. The builder assigns generated decoy flags
-and groups.
+`--decoy-method shuffle` for seeded shuffling. The decoys are those of a FASTA build with the same
+targets: one residue order per sequence, for all its modified forms and charges, and none that is the
+sequence of a target or of another target's decoy. A reversal that is not free leaves the target
+without a decoy; a shuffle is tried again. The builder prints how many targets got none.
 
 Add `--ms-context INSTRUMENT::DETECTOR::FRAGMENTATION::ENERGY`, or `--nce` for the energy alone, to
 predict fragments for an acquisition setting, as in a FASTA build. Without either, the setting counts

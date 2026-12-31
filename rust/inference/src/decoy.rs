@@ -1,140 +1,128 @@
-//! The residue orders that turn a target into a decoy.
+//! One residue order per stripped target sequence, which makes the decoys of all its precursors.
 
 use std::collections::HashSet;
 
 use msspeculator_core::peptide::{Peptide, Site};
 
-use crate::library::pseudo_reverse_peptide;
-use crate::proteome::{Digest, Residues};
 use crate::request::Decoys;
 
 /// How many shuffles a target gets to find a free one.
-pub(crate) const SHUFFLE_ATTEMPTS: usize = 32;
+const SHUFFLE_ATTEMPTS: u64 = 32;
 
-/// The decoys of a FASTA build: one order per digested peptide, shared by its modified forms and
-/// charges.
-pub(crate) enum DigestDecoys<'a> {
-    None,
-    PseudoReverse {
-        digest: &'a Digest,
-    },
-    Shuffle {
-        digest: &'a Digest,
-        seed: u64,
-        /// Hashes of the decoy sequences given out. A clash between two hashes costs a retry,
-        /// never a repeated decoy, so eight bytes stand in for the sequence.
-        used: HashSet<u64>,
-    },
+pub(crate) struct DecoyOrders<'a> {
+    decoys: Decoys,
+    /// Whether the first sequence, a target's, may not have the second as its decoy.
+    taken: &'a dyn Fn(&str, &str) -> bool,
+    /// Hashes of the shuffles given out. A clash costs a retry, never a repeated decoy.
+    used: HashSet<u64>,
+    /// The sequence last asked for, its order, and whether that order is free.
+    sequence: String,
+    order: Vec<usize>,
+    free: bool,
+    candidate: String,
 }
 
-pub(crate) enum DecoyOrder {
-    PseudoReversed,
-    Shuffled(Vec<usize>),
-}
-
-impl<'a> DigestDecoys<'a> {
-    pub(crate) fn new(decoys: Decoys, digest: &'a Digest) -> Self {
-        match decoys {
-            Decoys::None => Self::None,
-            Decoys::PseudoReverse => Self::PseudoReverse { digest },
-            Decoys::Shuffle { seed } => Self::Shuffle {
-                digest,
-                seed,
-                used: HashSet::with_capacity(digest.peptides()),
-            },
+impl<'a> DecoyOrders<'a> {
+    /// `targets` is an upper bound on the distinct sequences that will be asked for.
+    pub(crate) fn new(
+        decoys: Decoys,
+        targets: usize,
+        taken: &'a dyn Fn(&str, &str) -> bool,
+    ) -> Self {
+        let shuffles = match decoys {
+            Decoys::None | Decoys::PseudoReverse => 0,
+            Decoys::Shuffle { seed: _ } => targets,
+        };
+        Self {
+            decoys,
+            taken,
+            used: HashSet::with_capacity(shuffles),
+            sequence: String::new(),
+            order: Vec::new(),
+            free: false,
+            candidate: String::new(),
         }
     }
 
-    /// The order for one digested peptide, or `None` when it gets no decoy. Ask once per peptide,
-    /// in digest order: a shuffle depends on the ones given out before it.
-    pub(crate) fn order(&mut self, sequence: &str) -> Option<DecoyOrder> {
-        match self {
-            Self::None => None,
-            // Only the target collision has to be checked. Pseudo-reversal pins the termini and
-            // turns the interior around, so applying it twice returns the original: it is an
-            // involution, therefore injective, therefore two distinct peptides can never reverse
-            // to the same decoy. `pseudo_reverse_is_an_involution` pins that.
-            Self::PseudoReverse { digest } => (!digest
-                .contains(Residues::pseudo_reversed(sequence)))
-            .then_some(DecoyOrder::PseudoReversed),
-            Self::Shuffle { digest, seed, used } => (0..SHUFFLE_ATTEMPTS).find_map(|attempt| {
-                let seed = seed_for(*seed, sequence, 0, attempt as u64);
-                let order = shuffle_order(sequence.len(), seed);
-                let decoy = reorder(sequence, &order);
-                let free = !digest.contains(Residues::target(&decoy))
-                    && used.insert(seed_for(0, &decoy, 0, 0));
-                free.then_some(DecoyOrder::Shuffled(order))
-            }),
+    /// The order for one target sequence, or `None` when it gets no decoy. Ask for the same
+    /// sequence only in a row, and for the sequences in a fixed order: a shuffle depends on those
+    /// before it.
+    pub(crate) fn find(&mut self, sequence: &str) -> Option<&[usize]> {
+        if self.sequence != sequence {
+            self.sequence.clear();
+            self.sequence.push_str(sequence);
+            let attempts = match self.decoys {
+                Decoys::None => 0,
+                Decoys::PseudoReverse => 1,
+                Decoys::Shuffle { seed: _ } => SHUFFLE_ATTEMPTS,
+            };
+            self.free = (0..attempts).any(|attempt| self.attempt(attempt));
+        }
+        self.free.then_some(self.order.as_slice())
+    }
+
+    fn attempt(&mut self, attempt: u64) -> bool {
+        let residues = self.sequence.as_bytes();
+        self.order.clear();
+        self.order.extend(0..residues.len());
+        // The first and last residue stay.
+        if let Some(interior) = self.order.get_mut(1..residues.len().saturating_sub(1)) {
+            match self.decoys {
+                Decoys::None => {}
+                Decoys::PseudoReverse => interior.reverse(),
+                Decoys::Shuffle { seed } => shuffle(interior, hash(seed ^ attempt, residues)),
+            }
+        }
+        self.candidate.clear();
+        let reordered = self.order.iter().map(|&index| residues[index] as char);
+        self.candidate.extend(reordered);
+        if (self.taken)(&self.sequence, &self.candidate) {
+            return false;
+        }
+        match self.decoys {
+            // Reversing twice gives the target back, so no two targets share a reversal.
+            Decoys::None | Decoys::PseudoReverse => true,
+            Decoys::Shuffle { seed: _ } => self.used.insert(hash(0, self.candidate.as_bytes())),
         }
     }
 }
 
-impl DecoyOrder {
-    /// The decoy of one modified form.
-    pub(crate) fn apply(&self, peptide: &Peptide) -> Peptide {
-        match self {
-            Self::PseudoReversed => pseudo_reverse_peptide(peptide),
-            Self::Shuffled(order) => reorder_peptide(peptide, order),
-        }
-    }
+/// Written out rather than taken from `std`: the value decides which decoys a library holds, so it
+/// has to be the same on every run, platform and toolchain.
+fn hash(seed: u64, residues: &[u8]) -> u64 {
+    residues
+        .iter()
+        .fold(seed ^ 0xcbf29ce484222325, |state, &residue| {
+            (state ^ u64::from(residue)).wrapping_mul(0x100000001b3)
+        })
 }
 
-pub(crate) fn warn_skipped(skipped: usize, decoys: Decoys) {
-    if skipped > 0 {
-        eprintln!(
-            "warning: skipped {skipped} generated decoys with no collision-free {} candidate; targets remain in the library",
-            decoys.method()
-        );
-    }
-}
-
-/// Written out rather than taken from `std`, whose hashers may change: the value decides which
-/// decoys a library holds, so it has to be the same on every run and platform.
-pub(crate) fn seed_for(seed: u64, sequence: &str, charge: i64, attempt: u64) -> u64 {
-    let mut state = seed ^ 0xcbf29ce484222325 ^ (charge as u64) ^ attempt;
-    for byte in sequence.bytes() {
-        state = (state ^ byte as u64).wrapping_mul(0x100000001b3);
-    }
-    state
-}
-
-/// A seeded order for `length` residues that leaves the first and last in place.
-pub(crate) fn shuffle_order(length: usize, seed: u64) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..length).collect();
-    let mut state = seed;
-    for i in (2..length.saturating_sub(1)).rev() {
+fn shuffle(interior: &mut [usize], mut state: u64) {
+    for i in (1..interior.len()).rev() {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
-        let j = 1 + (state % i as u64) as usize;
-        order.swap(i, j);
+        interior.swap(i, (state % (i as u64 + 1)) as usize);
     }
-    order
 }
 
-fn reorder(sequence: &str, order: &[usize]) -> String {
-    let residues = sequence.as_bytes();
-    order.iter().map(|&index| residues[index] as char).collect()
-}
-
-/// The peptide with its residues in another order, each residue modification moved with its
-/// residue.
+/// The peptide with its residues in another order. Residue modifications move with their residue,
+/// global labels stay.
 pub(crate) fn reorder_peptide(peptide: &Peptide, order: &[usize]) -> Peptide {
-    let mut inverse = vec![0; order.len()];
-    for (new, &old) in order.iter().enumerate() {
-        inverse[old] = new;
-    }
-    let mods = peptide
-        .mods
-        .iter()
-        .map(|(site, spec)| {
-            let moved = match site {
-                Site::Residue(index) => Site::Residue(inverse[*index]),
-                other => *other,
-            };
-            (moved, spec.clone())
-        })
-        .collect();
-    // A decoy is the same molecule rearranged, so it keeps its target's global isotope labels.
-    Peptide::new(reorder(&peptide.sequence, order), mods).with_labels(peptide.labels)
+    let residues = peptide.sequence.as_bytes();
+    assert_eq!(residues.len(), order.len());
+    let moved = |site: &Site| match site {
+        Site::Residue(index) => {
+            let position = order.iter().position(|from| from == index);
+            Site::Residue(position.expect("an order holds every residue"))
+        }
+        Site::NTerm | Site::CTerm => *site,
+    };
+    let mods = peptide.mods.iter();
+    Peptide::new(
+        order.iter().map(|&index| residues[index] as char).collect(),
+        mods.map(|(site, spec)| (moved(site), spec.clone()))
+            .collect(),
+    )
+    .with_labels(peptide.labels)
 }
