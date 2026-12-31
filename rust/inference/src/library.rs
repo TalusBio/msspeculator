@@ -264,7 +264,8 @@ pub struct SpectrumRow<'a> {
     /// Whether this spectrum belongs to the generated decoy set.
     pub decoy: bool,
     /// Stable numeric competition group: one per target peptidoform and charge. The target keeps
-    /// its group when the decoy is collision-skipped; absent when decoys are disabled.
+    /// its group when the decoy is collision-skipped, and a decoy supplied alone has its own.
+    /// Absent from a FASTA build when decoys are disabled.
     pub decoy_group: Option<usize>,
     pub charge: i64,
     pub precursor_mz: f64,

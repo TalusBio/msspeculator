@@ -105,13 +105,24 @@ pub struct Inputs {
     pub sequence: SequenceInput,
 }
 
-/// One sequence source. The tag makes FASTA and peptide TSV mutually exclusive
-/// in the published provenance, and keeps their path and digest together.
+/// One sequence source. The tag makes the sources mutually exclusive in the published
+/// provenance, and keeps a file's path and digest together.
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SequenceInput {
-    Fasta { path: String, blake2b_256: String },
-    Peptides { path: String, blake2b_256: String },
+    Fasta {
+        path: String,
+        blake2b_256: String,
+    },
+    Peptides {
+        path: String,
+        blake2b_256: String,
+    },
+    /// Peptides the caller held. The digest is over one JSON line per supplied peptide, in order:
+    /// `[proforma, charge, [protein, ..], decoy, group]`.
+    InMemoryPeptides {
+        blake2b_256: String,
+    },
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -456,7 +467,8 @@ fn assemble_provenance(
 }
 
 pub(crate) fn resolve_peptide_provenance(
-    opts: &crate::peptide_library::PeptideLibraryOptions<'_>,
+    opts: &crate::peptide_library::PeptideStreamOptions<'_>,
+    sequence: SequenceInput,
     output: Option<Output>,
     artifact: &Artifact,
     model_digest: &str,
@@ -466,10 +478,7 @@ pub(crate) fn resolve_peptide_provenance(
             model: opts.model.spec(),
             model_blake2b_256: model_digest.to_string(),
             activation_override: None,
-            sequence: SequenceInput::Peptides {
-                path: opts.peptides.display().to_string(),
-                blake2b_256: msspeculator_core::digest_file(opts.peptides)?,
-            },
+            sequence,
         },
         digestion: None,
         modifications: None,

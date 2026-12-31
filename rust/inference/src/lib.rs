@@ -23,7 +23,10 @@ pub use library::{
 pub use msspeculator_core::{
     Artifact, BuiltinModel, ModelSource, MsContext, Prediction, PreparedContext,
 };
-pub use peptide_library::{write_peptide_library, DecoyMethod, PeptideLibraryOptions};
+pub use peptide_library::{
+    stream_peptide_library, write_peptide_library, DecoyMethod, GroupMembers, PeptideEntry,
+    PeptideGroup, PeptideLibraryOptions, PeptideStreamOptions,
+};
 pub use progress::{Exactness, Phase, Progress, ProgressFn};
 pub use proteome::{FastaId, ProteinGroup, Residues};
 pub use provenance::{sidecar_path, LibraryProvenance, Settings};

@@ -7,17 +7,19 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
+use msspeculator_core::builtin::digest_bytes;
 use msspeculator_core::peptide::Peptide;
 use msspeculator_core::{predict_precursors, ModelSource, MsContext, Precursor, PreparedContext};
 
-use crate::diann::DiannSink;
 use crate::library::{
     make_spectrum_row, output_spelling, LibraryFormat, LibrarySink, LibraryStats, SpectrumIdentity,
 };
 use crate::mzspeclib::{check_representable, MzSpecLibSink};
 use crate::progress::{Phase, ProgressFn, Reporter};
 use crate::proteome::{ProteinGroup, Residues};
-use crate::provenance::{resolve_peptide_provenance, write_sidecar, LibraryProvenance, Output};
+use crate::provenance::{
+    resolve_peptide_provenance, write_sidecar, LibraryProvenance, Output, SequenceInput,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecoyMethod {
@@ -34,19 +36,52 @@ impl DecoyMethod {
     }
 }
 
-pub struct PeptideLibraryOptions<'a> {
+/// How to predict a list of peptides, whichever way the list arrives.
+pub struct PeptideStreamOptions<'a> {
     pub model: ModelSource,
-    pub peptides: &'a Path,
-    pub out: &'a Path,
-    pub config_out: Option<&'a Path>,
     pub ms_context: Option<&'a MsContext>,
     pub min_intensity: f64,
     pub max_fragments: Option<usize>,
+    /// Add a decoy for every target that was given none.
     pub generate_decoys: bool,
     pub decoy_method: DecoyMethod,
     pub decoy_seed: u64,
     pub progress: Option<&'a ProgressFn<'a>>,
+}
+
+/// Predicting a peptide TSV and writing the library to a file.
+pub struct PeptideLibraryOptions<'a> {
+    pub stream: PeptideStreamOptions<'a>,
+    pub peptides: &'a Path,
+    pub out: &'a Path,
+    pub config_out: Option<&'a Path>,
     pub before_writing: Option<&'a dyn Fn(&LibraryProvenance)>,
+}
+
+/// A peptidoform and the proteins it came from, whose IDs reach the library as given.
+#[derive(Clone, Debug)]
+pub struct PeptideEntry {
+    pub peptide: Peptide,
+    pub proteins: Vec<String>,
+}
+
+/// The entries that compete with each other, all predicted at one charge.
+#[derive(Clone, Debug)]
+pub struct PeptideGroup {
+    pub charge: i64,
+    pub members: GroupMembers,
+}
+
+#[derive(Clone, Debug)]
+pub enum GroupMembers {
+    /// Gets a decoy when [`PeptideStreamOptions::generate_decoys`] is set.
+    Target(PeptideEntry),
+    /// A decoy whose target is not in the library.
+    Decoy(PeptideEntry),
+    Pair {
+        target: PeptideEntry,
+        decoy: PeptideEntry,
+    },
 }
 
 struct Row {
@@ -57,6 +92,71 @@ struct Row {
     decoy: bool,
     group: usize,
     generated: bool,
+}
+
+impl Row {
+    fn supplied(entry: PeptideEntry, charge: i64, decoy: bool, group: usize) -> Result<Self> {
+        let PeptideEntry { peptide, proteins } = entry;
+        if charge < 1 {
+            bail!("charge must be positive");
+        }
+        // Whatever has no mass has no prediction, and is refused while the output is untouched.
+        peptide
+            .residue_masses()
+            .with_context(|| format!("unsupported peptide {}", peptide.modified_sequence()))?;
+        if proteins.is_empty() || proteins.iter().any(String::is_empty) {
+            bail!("a peptide needs protein IDs, none of them empty");
+        }
+        let members = (0..proteins.len()).map(|i| i as u32).collect();
+        Ok(Self {
+            peptide,
+            charge,
+            proteins,
+            members,
+            decoy,
+            group,
+            generated: false,
+        })
+    }
+}
+
+/// Groups are numbered from 1 in the order given, a target before its decoy.
+fn group_rows(groups: Vec<PeptideGroup>) -> Result<Vec<Row>> {
+    let mut rows = Vec::with_capacity(groups.len());
+    for (index, PeptideGroup { charge, members }) in groups.into_iter().enumerate() {
+        let group = index + 1;
+        let mut push = |entry, decoy| -> Result<()> {
+            let row = Row::supplied(entry, charge, decoy, group)
+                .with_context(|| format!("peptide group {group}"))?;
+            rows.push(row);
+            Ok(())
+        };
+        match members {
+            GroupMembers::Target(target) => push(target, false)?,
+            GroupMembers::Decoy(decoy) => push(decoy, true)?,
+            GroupMembers::Pair { target, decoy } => {
+                push(target, false)?;
+                push(decoy, true)?;
+            }
+        }
+    }
+    if rows.is_empty() {
+        bail!("no peptides to predict");
+    }
+    reject_duplicates(&rows)?;
+    Ok(rows)
+}
+
+/// The identity of a list that has no file to hash: one JSON line per row, in order.
+fn digest_rows(rows: &[Row]) -> Result<String> {
+    let mut listing = Vec::new();
+    for row in rows {
+        let sequence = row.peptide.modified_sequence();
+        let identity = (sequence, row.charge, &row.proteins, row.decoy, row.group);
+        serde_json::to_writer(&mut listing, &identity)?;
+        listing.push(b'\n');
+    }
+    Ok(digest_bytes(&listing))
 }
 
 fn read_rows(path: &Path) -> Result<Vec<Row>> {
@@ -90,23 +190,14 @@ fn read_rows(path: &Path) -> Result<Vec<Row>> {
         let charge: i64 = charge.parse().with_context(|| {
             format!("peptide TSV line {line_no}: invalid charge in {notation:?}")
         })?;
-        if charge < 1 {
-            bail!("peptide TSV line {line_no}: charge must be positive");
-        }
         let peptide = Peptide::parse(sequence).with_context(|| {
             format!("peptide TSV line {line_no}: invalid proforma {notation:?}")
         })?;
-        peptide
-            .validate_mod_specs()
-            .with_context(|| format!("peptide TSV line {line_no}: unsupported modification"))?;
         let proteins: Vec<String> = fields[proteins_col]
             .split(';')
             .map(str::trim)
             .map(str::to_owned)
             .collect();
-        if proteins.iter().any(String::is_empty) {
-            bail!("peptide TSV line {line_no}: protein_ids must contain nonempty IDs separated by semicolons");
-        }
         let decoy = match decoy_col.map(|i| fields[i].trim()).unwrap_or("") {
             "" | "0" | "false" => false,
             "1" | "true" => true,
@@ -132,16 +223,10 @@ fn read_rows(path: &Path) -> Result<Vec<Row>> {
         } else {
             ungrouped.push(rows.len());
         }
-        let members = (0..proteins.len()).map(|i| i as u32).collect();
-        rows.push(Row {
-            peptide,
-            charge,
-            proteins,
-            members,
-            decoy,
-            group: group.unwrap_or(0),
-            generated: false,
-        });
+        let entry = PeptideEntry { peptide, proteins };
+        let row = Row::supplied(entry, charge, decoy, group.unwrap_or(0))
+            .with_context(|| format!("peptide TSV line {line_no}"))?;
+        rows.push(row);
     }
     if rows.is_empty() {
         bail!("peptide TSV has no rows");
@@ -151,13 +236,13 @@ fn read_rows(path: &Path) -> Result<Vec<Row>> {
             .checked_add(offset + 1)
             .context("no numeric decoy_group IDs remain for ungrouped targets")?;
     }
+    reject_duplicates(&rows)?;
     validate_groups(&rows)?;
     Ok(rows)
 }
 
-fn validate_groups(rows: &[Row]) -> Result<()> {
-    let mut groups: HashMap<usize, (usize, usize, i64)> = HashMap::new();
-    let mut identities = HashSet::new();
+fn reject_duplicates(rows: &[Row]) -> Result<()> {
+    let mut identities = HashSet::with_capacity(rows.len());
     for row in rows {
         let identity = (row.peptide.modified_sequence(), row.charge);
         if !identities.insert(identity) {
@@ -167,6 +252,14 @@ fn validate_groups(rows: &[Row]) -> Result<()> {
                 row.charge
             );
         }
+    }
+    Ok(())
+}
+
+/// A declared group without its target is a mistyped ID, so a TSV cannot hold a lone decoy.
+fn validate_groups(rows: &[Row]) -> Result<()> {
+    let mut groups: HashMap<usize, (usize, usize, i64)> = HashMap::new();
+    for row in rows {
         let entry = groups.entry(row.group).or_insert((0, 0, row.charge));
         if entry.2 != row.charge {
             bail!("decoy_group {:?} mixes charge states", row.group);
@@ -303,9 +396,83 @@ fn add_decoys(rows: &mut Vec<Row>, method: DecoyMethod, seed: u64) -> usize {
     skipped
 }
 
+/// Predict peptides already in memory and hand every spectrum to `sink`.
+///
+/// The counterpart to [`write_peptide_library`], as [`stream_library`](crate::stream_library) is
+/// to [`write_library`](crate::write_library). Prediction runs on the calling thread, so the sink
+/// may borrow from the caller. Groups are numbered from 1 in the order given; spectra arrive by
+/// charge, then peptide length.
+///
+/// # Errors
+///
+/// On an empty list, a charge below 1, an entry without protein IDs, a peptide without a mass, or
+/// a peptidoform given twice at one charge. The sink is not called until all of these have passed.
+pub fn stream_peptide_library(
+    opts: &PeptideStreamOptions<'_>,
+    peptides: Vec<PeptideGroup>,
+    sink: impl LibrarySink,
+) -> Result<LibraryStats> {
+    let read = || {
+        let rows = group_rows(peptides)?;
+        let blake2b_256 = digest_rows(&rows)?;
+        Ok((rows, SequenceInput::InMemoryPeptides { blake2b_256 }))
+    };
+    run_peptides(opts, read, None, |_| Ok(sink)).map(|(stats, _)| stats)
+}
+
 /// Predict exactly the supplied modified peptidoforms and charges. TSV columns are
 /// `proforma`, `protein_ids`, and optionally `decoy`, `decoy_group`.
 pub fn write_peptide_library(opts: &PeptideLibraryOptions<'_>) -> Result<LibraryStats> {
+    let (format, compressed) = output_spelling(opts.out);
+    if format != LibraryFormat::MzSpecLib {
+        bail!("peptide input requires an .mzspeclib or .mzspeclib.txt output (optionally .gz) to retain decoy_group");
+    }
+    let read = || {
+        let sequence = SequenceInput::Peptides {
+            path: opts.peptides.display().to_string(),
+            blake2b_256: msspeculator_core::digest_file(opts.peptides)?,
+        };
+        Ok((read_rows(opts.peptides)?, sequence))
+    };
+    let output = Output {
+        path: opts.out.display().to_string(),
+        format: format.name(),
+        compressed,
+        counts: None,
+        timing: None,
+    };
+    // Runs after every input check, because creating the file truncates the library it replaces.
+    let open = |provenance: &LibraryProvenance| {
+        if let Some(report) = opts.before_writing {
+            report(provenance);
+        }
+        check_representable(provenance)?;
+        let file = File::create(opts.out)
+            .with_context(|| format!("creating library {}", opts.out.display()))?;
+        let writer: Box<dyn Write + Send> = if compressed {
+            Box::new(flate2::write::GzEncoder::new(
+                file,
+                flate2::Compression::default(),
+            ))
+        } else {
+            Box::new(file)
+        };
+        Ok(MzSpecLibSink::new(BufWriter::new(writer), opts.out))
+    };
+    let (stats, provenance) = run_peptides(&opts.stream, read, Some(output), open)?;
+    if let Some(path) = opts.config_out {
+        write_sidecar(path, &provenance, &stats)?;
+    }
+    Ok(stats)
+}
+
+/// The job both routes share. `open` runs once everything that can refuse the input has.
+fn run_peptides<S: LibrarySink>(
+    opts: &PeptideStreamOptions<'_>,
+    read: impl FnOnce() -> Result<(Vec<Row>, SequenceInput)>,
+    output: Option<Output>,
+    open: impl FnOnce(&LibraryProvenance) -> Result<S>,
+) -> Result<(LibraryStats, LibraryProvenance)> {
     if !(0.0..=1.0).contains(&opts.min_intensity) {
         bail!(
             "min_intensity must be in [0, 1], got {}",
@@ -315,7 +482,7 @@ pub fn write_peptide_library(opts: &PeptideLibraryOptions<'_>) -> Result<Library
     let reporter = Reporter::new(opts.progress);
     reporter.at(Phase::Digesting, 0, 0);
     let started = Instant::now();
-    let mut rows = read_rows(opts.peptides)?;
+    let (mut rows, sequence) = read()?;
     let unique_proteins: HashSet<&str> = rows
         .iter()
         .flat_map(|row| row.proteins.iter().map(String::as_str))
@@ -338,39 +505,9 @@ pub fn write_peptide_library(opts: &PeptideLibraryOptions<'_>) -> Result<Library
     let loaded = msspeculator_core::load_source(opts.model.clone())?;
     let context = PreparedContext::new(&loaded.artifact, opts.ms_context, None)?;
     let load_elapsed = load_started.elapsed();
-    let (format, compressed) = output_spelling(opts.out);
-    if format != LibraryFormat::MzSpecLib {
-        bail!("peptide input requires an .mzspeclib or .mzspeclib.txt output (optionally .gz) to retain decoy_group");
-    }
-    let output = Some(Output {
-        path: opts.out.display().to_string(),
-        format: format.name(),
-        compressed,
-        counts: None,
-        timing: None,
-    });
-    let provenance = resolve_peptide_provenance(opts, output, &loaded.artifact, &loaded.digest)?;
-    if let Some(report) = opts.before_writing {
-        report(&provenance);
-    }
-    if format == LibraryFormat::MzSpecLib {
-        check_representable(&provenance)?;
-    }
-    let file = File::create(opts.out)
-        .with_context(|| format!("creating library {}", opts.out.display()))?;
-    let writer: Box<dyn Write + Send> = if compressed {
-        Box::new(flate2::write::GzEncoder::new(
-            file,
-            flate2::Compression::default(),
-        ))
-    } else {
-        Box::new(file)
-    };
-    let writer = BufWriter::new(writer);
-    let mut sink: Box<dyn LibrarySink> = match format {
-        LibraryFormat::DiannTsv => Box::new(DiannSink { writer }),
-        LibraryFormat::MzSpecLib => Box::new(MzSpecLibSink::new(writer, opts.out)),
-    };
+    let provenance =
+        resolve_peptide_provenance(opts, sequence, output, &loaded.artifact, &loaded.digest)?;
+    let mut sink = open(&provenance)?;
     sink.header(&provenance)?;
     let predict_started = Instant::now();
     reporter.at(Phase::Predicting, 0, rows.len() as u64);
@@ -428,10 +565,7 @@ pub fn write_peptide_library(opts: &PeptideLibraryOptions<'_>) -> Result<Library
     stats.digest = read_elapsed;
     stats.load = load_elapsed;
     stats.predict = predict_started.elapsed();
-    if let Some(path) = opts.config_out {
-        write_sidecar(path, &provenance, &stats)?;
-    }
-    Ok(stats)
+    Ok((stats, provenance))
 }
 
 #[cfg(test)]
@@ -627,17 +761,19 @@ mod tests {
             energy: Some(27.0),
         };
         let stats = write_peptide_library(&PeptideLibraryOptions {
-            model: ModelSource::Builtin(BuiltinModel::SmallV0),
+            stream: PeptideStreamOptions {
+                model: ModelSource::Builtin(BuiltinModel::SmallV0),
+                ms_context: Some(&setting),
+                min_intensity: 0.01,
+                max_fragments: Some(4),
+                generate_decoys: true,
+                decoy_method: DecoyMethod::Shuffle,
+                decoy_seed: 42,
+                progress: None,
+            },
             peptides: input.path(),
             out: out.path(),
             config_out: Some(sidecar.path()),
-            ms_context: Some(&setting),
-            min_intensity: 0.01,
-            max_fragments: Some(4),
-            generate_decoys: true,
-            decoy_method: DecoyMethod::Shuffle,
-            decoy_seed: 42,
-            progress: None,
             before_writing: None,
         })
         .unwrap();
@@ -660,6 +796,132 @@ mod tests {
         assert_eq!(config["context"]["ms"]["energy"], 27.0);
     }
 
+    fn entry(proforma: &str, proteins: &[&str]) -> PeptideEntry {
+        PeptideEntry {
+            peptide: Peptide::parse(proforma).unwrap(),
+            proteins: proteins.iter().map(|id| id.to_string()).collect(),
+        }
+    }
+
+    fn generating_decoys(decoy_method: DecoyMethod) -> PeptideStreamOptions<'static> {
+        PeptideStreamOptions {
+            model: ModelSource::Builtin(BuiltinModel::SmallV0),
+            ms_context: None,
+            min_intensity: 0.01,
+            max_fragments: Some(4),
+            generate_decoys: true,
+            decoy_method,
+            decoy_seed: 42,
+            progress: None,
+        }
+    }
+
+    #[test]
+    fn peptides_in_memory_give_the_rows_their_tsv_gives() {
+        let input = Scratch::holding(
+            "same-peptides.tsv",
+            "proforma\tprotein_ids\tdecoy\tdecoy_group\n\
+             PEC[UNIMOD:4]TIDEK/2\tP1;P2\tfalse\t1\n\
+             PECTIDEK/2\tP1\tfalse\t2\n\
+             PECTDIEK/2\tP1\ttrue\t2\n\
+             PEC[UNIMOD:4]TIDEK/3\tP1;P2\tfalse\t3\n\
+             <15N>LVNELTEFAK/2\tP3\tfalse\t4\n",
+        );
+        let target = |charge, target| PeptideGroup {
+            charge,
+            members: GroupMembers::Target(target),
+        };
+        let peptides = vec![
+            target(2, entry("PEC[UNIMOD:4]TIDEK", &["P1", "P2"])),
+            PeptideGroup {
+                charge: 2,
+                members: GroupMembers::Pair {
+                    target: entry("PECTIDEK", &["P1"]),
+                    decoy: entry("PECTDIEK", &["P1"]),
+                },
+            },
+            target(3, entry("PEC[UNIMOD:4]TIDEK", &["P1", "P2"])),
+            target(2, entry("<15N>LVNELTEFAK", &["P3"])),
+        ];
+        for method in [DecoyMethod::PseudoReverse, DecoyMethod::Shuffle] {
+            let out = Scratch::new("same-peptides.mzspeclib.txt");
+            let from_tsv = write_peptide_library(&PeptideLibraryOptions {
+                stream: generating_decoys(method),
+                peptides: input.path(),
+                out: out.path(),
+                config_out: None,
+                before_writing: None,
+            })
+            .unwrap();
+            let mut streamed = Vec::new();
+            let sink = MzSpecLibSink::new(&mut streamed, out.path());
+            let from_memory =
+                stream_peptide_library(&generating_decoys(method), peptides.clone(), sink).unwrap();
+            assert_eq!((from_tsv.precursors, from_tsv.decoys), (8, 4));
+            assert_eq!((from_memory.precursors, from_memory.decoys), (8, 4));
+
+            let written = std::fs::read_to_string(out.path()).unwrap();
+            let streamed = String::from_utf8(streamed).unwrap();
+            let (_, written) = written.split_once("<AttributeSet").unwrap();
+            let (header, streamed) = streamed.split_once("<AttributeSet").unwrap();
+            assert_eq!(streamed, written);
+            assert!(header.contains("value=in_memory_peptides\n"));
+            assert!(!header.contains("inputs.sequence.path"));
+        }
+    }
+
+    #[test]
+    fn a_decoy_without_its_target_is_alone_in_its_group() {
+        struct Rows<'a>(&'a mut Vec<(String, bool, Option<usize>)>);
+        impl LibrarySink for Rows<'_> {
+            fn header(&mut self, _: &LibraryProvenance) -> Result<()> {
+                Ok(())
+            }
+            fn spectrum(&mut self, row: &crate::SpectrumRow<'_>) -> Result<()> {
+                self.0
+                    .push((row.proforma.to_string(), row.decoy, row.decoy_group));
+                Ok(())
+            }
+            fn finish(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let group = |members| PeptideGroup { charge: 2, members };
+        let peptides = vec![
+            group(GroupMembers::Decoy(entry("PECTDIEK", &["P1"]))),
+            group(GroupMembers::Target(entry("PEPTIDEK", &["P2"]))),
+        ];
+        let mut rows = Vec::new();
+        let options = generating_decoys(DecoyMethod::PseudoReverse);
+        stream_peptide_library(&options, peptides, Rows(&mut rows)).unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("PECTDIEK".to_string(), true, Some(1)),
+                ("PEPTIDEK".to_string(), false, Some(2)),
+                ("PEDITPEK".to_string(), true, Some(2)),
+            ]
+        );
+
+        // In a TSV the same decoy is a mistyped group, refused before the output is touched.
+        let input = Scratch::holding(
+            "lone-decoy.tsv",
+            "proforma\tprotein_ids\tdecoy\tdecoy_group\nPECTDIEK/2\tP1\ttrue\t1\n",
+        );
+        let out = Scratch::holding("lone-decoy.mzspeclib.txt", "the previous library");
+        let error = write_peptide_library(&PeptideLibraryOptions {
+            stream: options,
+            peptides: input.path(),
+            out: out.path(),
+            config_out: None,
+            before_writing: None,
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("needs one target"), "{error}");
+        let kept = std::fs::read_to_string(out.path()).unwrap();
+        assert_eq!(kept, "the previous library");
+    }
+
     #[test]
     fn predicts_peptides_of_different_lengths_at_one_charge() {
         let input = Scratch::holding(
@@ -668,17 +930,19 @@ mod tests {
         );
         let out = Scratch::new("mixed-lengths.mzspeclib.txt");
         let stats = write_peptide_library(&PeptideLibraryOptions {
-            model: ModelSource::Builtin(BuiltinModel::SmallV0),
+            stream: PeptideStreamOptions {
+                model: ModelSource::Builtin(BuiltinModel::SmallV0),
+                ms_context: None,
+                min_intensity: 0.01,
+                max_fragments: Some(4),
+                generate_decoys: false,
+                decoy_method: DecoyMethod::Shuffle,
+                decoy_seed: 42,
+                progress: None,
+            },
             peptides: input.path(),
             out: out.path(),
             config_out: None,
-            ms_context: None,
-            min_intensity: 0.01,
-            max_fragments: Some(4),
-            generate_decoys: false,
-            decoy_method: DecoyMethod::Shuffle,
-            decoy_seed: 42,
-            progress: None,
             before_writing: None,
         })
         .unwrap();
@@ -700,17 +964,19 @@ mod tests {
         let peaks = |name: &str, ms_context: Option<&MsContext>| -> Vec<String> {
             let out = Scratch::new(name);
             write_peptide_library(&PeptideLibraryOptions {
-                model: ModelSource::Builtin(BuiltinModel::SmallV0),
+                stream: PeptideStreamOptions {
+                    model: ModelSource::Builtin(BuiltinModel::SmallV0),
+                    ms_context,
+                    min_intensity: 0.01,
+                    max_fragments: None,
+                    generate_decoys: false,
+                    decoy_method: DecoyMethod::Shuffle,
+                    decoy_seed: 42,
+                    progress: None,
+                },
                 peptides: input.path(),
                 out: out.path(),
                 config_out: None,
-                ms_context,
-                min_intensity: 0.01,
-                max_fragments: None,
-                generate_decoys: false,
-                decoy_method: DecoyMethod::Shuffle,
-                decoy_seed: 42,
-                progress: None,
                 before_writing: None,
             })
             .unwrap();

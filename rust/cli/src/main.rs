@@ -12,7 +12,7 @@ mod diagnostics;
 mod progress;
 use msspeculator_inference::{
     check_against, library, sidecar_path, write_peptide_library, DecoyMethod, LibraryCheck,
-    LibraryProvenance, PeptideLibraryOptions, Settings,
+    LibraryProvenance, PeptideLibraryOptions, PeptideStreamOptions, Settings,
 };
 
 #[derive(Parser)]
@@ -531,20 +531,22 @@ fn run_library(args: LibraryArgs) -> Result<()> {
         }
         let ms_context = args.context.ms_context();
         write_peptide_library(&PeptideLibraryOptions {
-            model,
+            stream: PeptideStreamOptions {
+                model,
+                ms_context: ms_context.as_ref(),
+                min_intensity: args.min_intensity,
+                max_fragments: args.max_fragments,
+                generate_decoys: args.decoys,
+                decoy_method: args
+                    .decoy_method
+                    .unwrap_or(CliDecoyMethod::PseudoReverse)
+                    .into(),
+                decoy_seed: args.decoy_seed.unwrap_or(42),
+                progress: Some(&report),
+            },
             peptides,
             out: &args.out,
             config_out: config_out.as_deref(),
-            ms_context: ms_context.as_ref(),
-            min_intensity: args.min_intensity,
-            max_fragments: args.max_fragments,
-            generate_decoys: args.decoys,
-            decoy_method: args
-                .decoy_method
-                .unwrap_or(CliDecoyMethod::PseudoReverse)
-                .into(),
-            decoy_seed: args.decoy_seed.unwrap_or(42),
-            progress: Some(&report),
             before_writing: Some(&overwrite),
         })?
     } else {
