@@ -78,14 +78,18 @@ pub struct PrecursorRules {
 
 /// The decoys to add for targets that came without one.
 ///
-/// A FASTA build skips a decoy whose stripped sequence is already a target. A list retries with
-/// fewer residues reversed, or another shuffle, until the peptidoform is new, and leaves the
-/// target unpaired when none is.
+/// Internal residues move and take their modifications along; the first and last stay. A target
+/// whose every candidate is taken keeps its group and has no decoy.
+///
+/// In a FASTA build all modified forms and charges of a peptide share one order, and a decoy's
+/// stripped sequence is never a target's or another decoy's. In a list each entry gets its own
+/// order, and what must be new is the peptidoform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decoys {
     None,
+    /// The interior read backwards. When that is taken, a list tries reversing fewer residues.
     PseudoReverse,
-    /// For a list of peptides only.
+    /// A random order, the same for the same seed and input. Up to 32 are tried.
     Shuffle {
         seed: u64,
     },
@@ -185,9 +189,6 @@ impl LibraryRequest<'_> {
                 digestion.min_length,
                 digestion.max_length
             );
-        }
-        if matches!(self.decoys, Decoys::Shuffle { seed: _ }) {
-            bail!("shuffled decoys need a list of peptides; a FASTA build pseudo-reverses");
         }
         Ok(())
     }

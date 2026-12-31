@@ -277,14 +277,14 @@ struct LibraryArgs {
     /// Skip the resolved-configuration sidecar.
     #[arg(long)]
     no_config_out: bool,
-    /// Generate decoys. FASTA uses pseudo-reverse; peptide TSV uses --decoy-method.
+    /// Generate decoys, by --decoy-method.
     #[arg(long)]
     decoys: bool,
-    /// Decoy method for peptide TSV builds.
-    #[arg(long, value_enum, requires = "peptides")]
+    /// Decoy method [default: pseudo-reverse].
+    #[arg(long, value_enum)]
     decoy_method: Option<CliDecoyMethod>,
-    /// Seed for shuffled peptide TSV decoys.
-    #[arg(long, requires = "peptides")]
+    /// Seed for shuffled decoys [default: 42].
+    #[arg(long)]
     decoy_seed: Option<u64>,
     /// Suppress the progress line. It already goes quiet when stderr is not a terminal, so this
     /// is for a log that should carry only the summary.

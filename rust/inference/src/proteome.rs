@@ -48,10 +48,8 @@ impl std::fmt::Display for FastaId<'_> {
 
 /// The stripped residues of one spectrum's peptide.
 ///
-/// A view over the digest rather than a sequence of its own, because a decoy's residues are a
-/// permutation of its target's: pinning the termini and reading the interior backwards produces
-/// them on demand. A decoy therefore costs no allocation and no second copy of residues the FASTA
-/// already holds.
+/// A view rather than a sequence of its own. It can read the interior backwards with the termini
+/// pinned, so asking whether a reversal is a target needs no allocation.
 ///
 /// Residues are ASCII by construction, so the iterator yields bytes.
 #[derive(Clone, Copy)]
@@ -61,11 +59,9 @@ pub struct Residues<'a> {
 }
 
 impl<'a> Residues<'a> {
-    /// The peptide as digested.
+    /// The residues as written.
     ///
-    /// Public, like [`Self::pseudo_reversed`], because a caller assembling a [`SpectrumRow`] for
-    /// its own tests needs both; the pipeline calls exactly these two, so there is no third
-    /// arrangement that only a test executes.
+    /// Public because a caller assembling a [`SpectrumRow`] for its own tests needs it.
     ///
     /// [`SpectrumRow`]: crate::SpectrumRow
     pub fn target(source: &'a str) -> Self {

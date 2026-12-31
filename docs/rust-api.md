@@ -284,26 +284,32 @@ The sink is moved onto the writer thread while workers predict, which is why `Li
 requires `Send`. `provenance.output` is `None` here: there is no path, no suffix-chosen format,
 and no compression to report.
 
-A peptide from several proteins carries them all. `SpectrumRow.proteins` is a `ProteinGroup`,
-whose `each` visits `FastaId` values borrowed from the digest, so a peptide in ten proteins
-allocates nothing. In a FASTA build a `FastaId` is the first whitespace-delimited token of the FASTA description line,
-unparsed: for a UniProt FASTA that is `sp|P00001|A_HUMAN`, which is a database, an accession and
-an entry name run together, so it is deliberately not called an accession. Identifiers are
-deduplicated, so a FASTA listing a protein twice under one name contributes one member, and a
+A peptide from several proteins carries them all. `SpectrumRow.proteins` is a `ProteinGroup`, whose
+`each` visits `FastaId` values borrowed from the digest, so a peptide in ten proteins allocates
+nothing. In a FASTA build a `FastaId` is the first whitespace-delimited token of the FASTA
+description line, unparsed: for a UniProt FASTA that is `sp|P00001|A_HUMAN`, which is a database, an
+accession and an entry name run together, so it is deliberately not called an accession. Identifiers
+are deduplicated, so a FASTA listing a protein twice under one name contributes one member, and a
 group is ordered by identifier rather than by position in the file. DIA-NN output joins the group
-with `;` because its format has one protein column; mzSpecLib writes one
-`MS:1000885|protein accession` line per member, which is the form a reader can take apart again.
+with `;` because its format has one protein column; mzSpecLib writes one `MS:1000885|protein
+accession` line per member, which is the form a reader can take apart again.
 
 `SpectrumRow` likewise carries `peptide: &Peptide` and `stripped: Residues` rather than either
 format's spelling of them: DIA-NN's writer renders `PEPC(UniMod:4)IDER`, mzSpecLib uses the
 ProForma string in `proforma`.
 
-Set `decoys: Decoys::PseudoReverse` to add pseudo-reversed decoys to a FASTA build. Internal residues are reversed while
-the first and last residues stay fixed, so `PEPTIDEK` becomes `PEDITPEK`. A decoy is skipped when
-that stripped sequence is already a target; two decoys cannot collide with each other, because
-reversing twice returns the original and the map is therefore injective. DIA-NN rows use `Decoy=1` and a
-`DECOY_` protein prefix. mzSpecLib entries claim a `Decoy` spectrum attribute set and use the
-PSI-MS [`unnatural peptidoform decoy spectrum`](https://github.com/HUPO-PSI/psi-ms-CV/blob/master/psi-ms.obo)
+Set `decoys: Decoys::PseudoReverse` to add pseudo-reversed decoys to a FASTA build. Internal
+residues are reversed while the first and last residues stay fixed, so `PEPTIDEK` becomes
+`PEDITPEK`. A decoy is skipped when that stripped sequence is already a target; two decoys cannot
+collide with each other, because reversing twice returns the original and the map is therefore
+injective.
+
+`Decoys::Shuffle { seed }` shuffles the internal residues instead. All modified forms and charges of
+a peptide share one order. A shuffle that equals a target or an earlier decoy is retried, up to 32
+times; then the target stays without a decoy and the build prints how many were skipped.
+
+DIA-NN rows use `Decoy=1` and a `DECOY_` protein prefix. mzSpecLib entries claim a `Decoy` spectrum
+attribute set and use the PSI-MS [`unnatural peptidoform decoy spectrum`](https://github.com/HUPO-PSI/psi-ms-CV/blob/master/psi-ms.obo)
 origin term.
 The `shuffle-and-reposition decoy spectrum` term is for rearranging peaks from an existing
 spectrum, which this predicted-decoy path does not do.

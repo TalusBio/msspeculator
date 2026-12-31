@@ -385,7 +385,14 @@ impl Settings {
                         variable: modifications.variable.to_vec(),
                         max_variable_mods: modifications.max_variable,
                     }),
-                    "skip_if_stripped_sequence_is_a_target",
+                    match request.decoys {
+                        Decoys::None | Decoys::PseudoReverse => {
+                            "skip_if_stripped_sequence_is_a_target"
+                        }
+                        Decoys::Shuffle { seed: _ } => {
+                            "retry_shuffle_then_skip_on_stripped_sequence_collision"
+                        }
+                    },
                 )
             }
             Source::Table(path) => {

@@ -12,6 +12,7 @@ use msspeculator_core::builtin::digest_bytes;
 use msspeculator_core::peptide::Peptide;
 use msspeculator_core::{predict_precursors, Precursor};
 
+use crate::decoy::{reorder_peptide, seed_for, shuffle_order, warn_skipped, SHUFFLE_ATTEMPTS};
 use crate::library::{
     load_model, make_spectrum_row, LibrarySink, LibraryStats, LoadedModel, SpectrumIdentity,
 };
@@ -242,62 +243,11 @@ fn validate_groups(rows: &[Row<'_>]) -> Result<()> {
     Ok(())
 }
 
-fn seed_for(seed: u64, sequence: &str, charge: i64, attempt: u64) -> u64 {
-    let mut state = seed ^ 0xcbf29ce484222325 ^ (charge as u64) ^ attempt;
-    for byte in sequence.bytes() {
-        state = (state ^ byte as u64).wrapping_mul(0x100000001b3);
-    }
-    state
-}
-
-fn shuffle_peptide(peptide: &Peptide, seed: u64) -> Peptide {
-    // Shuffle interior residues and carry residue modifications with their residues.
-    let length = peptide.sequence.len();
-    if length < 4 {
-        return peptide.clone();
-    }
-    let mut order: Vec<usize> = (0..length).collect();
-    let mut state = seed;
-    for i in (2..length - 1).rev() {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        let j = 1 + (state as usize % i);
-        order.swap(i, j);
-    }
-    reorder_peptide(peptide, &order)
-}
-
 fn reverse_interior(peptide: &Peptide, flank: usize) -> Peptide {
     let length = peptide.sequence.len();
     let mut order: Vec<usize> = (0..length).collect();
     order[flank..length - flank].reverse();
     reorder_peptide(peptide, &order)
-}
-
-fn reorder_peptide(peptide: &Peptide, order: &[usize]) -> Peptide {
-    let length = peptide.sequence.len();
-    let bytes = peptide.sequence.as_bytes();
-    let sequence: String = order.iter().map(|&index| bytes[index] as char).collect();
-    let mut inverse = vec![0; length];
-    for (new, &old) in order.iter().enumerate() {
-        inverse[old] = new;
-    }
-    let mods = peptide
-        .mods
-        .iter()
-        .map(|(site, spec)| {
-            let moved = match site {
-                msspeculator_core::peptide::Site::Residue(index) => {
-                    msspeculator_core::peptide::Site::Residue(inverse[*index])
-                }
-                other => *other,
-            };
-            (moved, spec.clone())
-        })
-        .collect();
-    // A decoy is the same molecule rearranged, so it keeps its target's global isotope labels.
-    Peptide::new(sequence, mods).with_labels(peptide.labels)
 }
 
 /// Add a decoy for every target without one, and count the targets that have to stay unpaired.
@@ -312,7 +262,8 @@ fn add_decoys(rows: &mut Vec<Row<'_>>, decoys: Decoys) -> usize {
         Decoys::Shuffle { seed } => &move |row, attempt| {
             let sequence = &row.peptide.sequence;
             let seed = seed_for(seed, sequence, row.charge, attempt as u64);
-            (attempt < 32).then(|| shuffle_peptide(&row.peptide, seed))
+            (attempt < SHUFFLE_ATTEMPTS)
+                .then(|| reorder_peptide(&row.peptide, &shuffle_order(sequence.len(), seed)))
         },
     };
     // A decoy must not have the identity of any target, even when that target
@@ -392,12 +343,7 @@ pub(crate) fn run_list(
     }
     let input_count = rows.len();
     let skipped = add_decoys(&mut rows, request.decoys);
-    if skipped > 0 {
-        eprintln!(
-            "warning: skipped {skipped} generated decoys with no collision-free {} candidate; targets remain in the library",
-            request.decoys.method()
-        );
-    }
+    warn_skipped(skipped, request.decoys);
     let read_elapsed = started.elapsed();
     reporter.at(Phase::Digesting, 1, 1);
     reporter.at(Phase::Loading, 0, 0);
@@ -542,15 +488,13 @@ mod tests {
         );
         assert!(rows[2].decoy && rows[3].decoy);
         assert_eq!(rows[2].group, rows[0].group);
-        let a = shuffle_peptide(
-            &rows[0].peptide,
-            seed_for(42, &rows[0].peptide.sequence, 2, 0),
-        );
-        let b = shuffle_peptide(
-            &rows[0].peptide,
-            seed_for(42, &rows[0].peptide.sequence, 2, 0),
-        );
-        assert_eq!(a.modified_sequence(), b.modified_sequence());
+        let shuffled = || {
+            let mut rows = table_rows(&table).unwrap();
+            assert_eq!(add_decoys(&mut rows, Decoys::Shuffle { seed: 42 }), 0);
+            let names = rows.iter().map(|row| row.peptide.modified_sequence());
+            names.collect::<Vec<_>>()
+        };
+        assert_eq!(shuffled(), shuffled());
     }
 
     #[test]
@@ -604,7 +548,7 @@ mod tests {
         let labelled = Peptide::parse("<15N>PEC[UNIMOD:4]TIDEK").unwrap();
         for decoy in [
             reverse_interior(&labelled, 1),
-            shuffle_peptide(&labelled, 7),
+            reorder_peptide(&labelled, &shuffle_order(labelled.sequence.len(), 7)),
         ] {
             assert_eq!(decoy.labels, labelled.labels);
             let shift = decoy.mono_mass().unwrap() - labelled.mono_mass().unwrap();
@@ -664,7 +608,8 @@ mod tests {
     #[test]
     fn shuffle_retries_when_its_first_candidate_is_a_target_at_another_charge() {
         let peptide = Peptide::parse("PEPTIDEK").unwrap();
-        let first = shuffle_peptide(&peptide, seed_for(7, &peptide.sequence, 2, 0));
+        let seed = seed_for(7, &peptide.sequence, 2, 0);
+        let first = reorder_peptide(&peptide, &shuffle_order(peptide.sequence.len(), seed));
         let input = Scratch::holding(
             "shuffle-collision.tsv",
             &format!(

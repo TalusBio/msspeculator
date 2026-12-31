@@ -13,6 +13,7 @@ use msspeculator_core::proforma::{
 };
 use msspeculator_core::{predict_precursors, Artifact, Precursor, Prediction, PreparedContext};
 
+use crate::decoy::{warn_skipped, DigestDecoys};
 use crate::peptide_library::{run_list, List};
 use crate::progress::{Phase, Reporter};
 use crate::proteome::{peptides, Digest, PeptideRef, ProteinGroup, Residues};
@@ -193,8 +194,7 @@ pub struct Peak<'a> {
 /// Every field is already checked to be physical and the transition list is already capped, so a
 /// sink's only job is spelling: no sink can disagree with another about what the library contains.
 pub struct SpectrumRow<'a> {
-    /// The peptide's residues. A view over the digest rather than a string, so a decoy is the
-    /// same residues read with its interior reversed instead of a second copy of them.
+    /// The peptide's residues, unmodified: those of [`Self::peptide`].
     pub stripped: Residues<'a>,
     /// The proteins whose digest produced this peptide, as a list. DIA-NN's `;` separator is a
     /// property of that format alone, so its writer joins them and nothing else has to know.
@@ -307,9 +307,8 @@ pub(crate) fn pseudo_reverse_peptide(peptide: &Peptide) -> Peptide {
             (site, spec.clone())
         })
         .collect();
-    // The same reversal `SpectrumRow.stripped` reports and the collision check asks about, rather
-    // than a second implementation of the rule: a divergence between them would emit a library
-    // whose stripped column disagreed with its modified-peptide column, silently.
+    // The same reversal the collision check asks about, rather than a second implementation of the
+    // rule: a divergence between them would let a decoy equal a target, silently.
     // A decoy is the same molecule rearranged, so it keeps its target's global isotope labels.
     Peptide::new(
         Residues::pseudo_reversed(&peptide.sequence).to_string(),
@@ -513,8 +512,7 @@ fn ccs_to_bruker_mobility(ccs: f64, charge: i64, precursor_mz: f64) -> f64 {
 /// One peptidoform on its way to a worker.
 ///
 /// Carries the flyweight rather than copies: `source` is an atomic increment and an index, and it
-/// answers the stripped sequence and the protein group without materializing either. A decoy adds
-/// nothing to that, because `decoy` already says how to read the same residues.
+/// answers the protein group, a decoy's included, without materializing it.
 struct PendingPeptide {
     source: PeptideRef,
     peptide: Peptide,
@@ -547,14 +545,6 @@ impl PredictedPeptide {
     fn decoy_group(&self, charge_index: usize) -> Option<usize> {
         self.decoy_group_base.map(|base| base + charge_index)
     }
-
-    fn stripped(&self) -> Residues<'_> {
-        if self.decoy {
-            Residues::pseudo_reversed(self.source.residues())
-        } else {
-            Residues::target(self.source.residues())
-        }
-    }
 }
 
 /// Validate one prediction and cap its transition list.
@@ -566,7 +556,7 @@ fn spectrum_row<'a>(
 ) -> Result<SpectrumRow<'a>> {
     make_spectrum_row(
         SpectrumIdentity {
-            stripped: item.stripped(),
+            stripped: Residues::target(&item.peptide.sequence),
             proteins: item.source.proteins(item.decoy),
             peptide: &item.peptide,
             decoy: item.decoy,
@@ -1033,8 +1023,9 @@ fn run_fasta(
     // instead of reporting the error it already has.
     drop(work_rx);
 
-    // `validate` has refused shuffling, so any decoys here are pseudo-reversed.
     let generate_decoys = request.decoys != Decoys::None;
+    let mut digest_decoys = DigestDecoys::new(request.decoys, &digest);
+    let mut skipped_decoys = 0usize;
     let mut next_decoy_group = 1usize;
     let mut precursors_outside_mz_range = 0usize;
     let mut pending: BTreeMap<usize, Vec<PendingPeptide>> = BTreeMap::new();
@@ -1051,21 +1042,14 @@ fn run_fasta(
             modifications.max_variable,
             &label_states,
         )?;
-        // Whether this peptide contributes a decoy, decided without building one.
-        //
-        // Only the target collision has to be checked. Pseudo-reversal pins the termini and turns
-        // the interior around, so applying it twice returns the original: it is an involution,
-        // therefore injective, therefore two distinct peptides can never reverse to the same
-        // decoy. `pseudo_reverse_is_an_involution` pins that, and is what a change of decoy
-        // method would break first.
-        let emit_decoy = generate_decoys && !digest.contains(Residues::pseudo_reversed(sequence));
+        let decoy_order = digest_decoys.order(sequence);
         for peptide in target_forms {
             // Decided on the target alone and shared with its decoy, which has the same residues
             // and modifications and so the same mass: one charge list keeps the pair's group IDs
             // aligned by construction rather than by a second, equal computation.
             let form_charges = precursor_charges(&peptide, &charges, precursor_mz_range)?;
             let outside = charges.len() - form_charges.len();
-            precursors_outside_mz_range += outside * (1 + usize::from(emit_decoy));
+            precursors_outside_mz_range += outside * (1 + usize::from(decoy_order.is_some()));
             // A form with no precursor in the range costs nothing: no encode, no head pass.
             if form_charges.is_empty() {
                 continue;
@@ -1079,7 +1063,10 @@ fn run_fasta(
                 next_decoy_group += form_charges.len();
                 base
             });
-            let decoy = emit_decoy.then(|| pseudo_reverse_peptide(&peptide));
+            let decoy = decoy_order.as_ref().map(|order| order.apply(&peptide));
+            if decoy.is_none() {
+                skipped_decoys += form_charges.len();
+            }
             if let (Some(decoy), Some(_)) = (&decoy, precursor_mz_range) {
                 assert_same_mass(&peptide, decoy)?;
             }
@@ -1143,6 +1130,10 @@ fn run_fasta(
     let mut stats = writer_handle
         .join()
         .map_err(|_| anyhow::anyhow!("library writer panicked"))??;
+    // A reversal is skipped silently: it is one known sequence that is already a target.
+    if matches!(request.decoys, Decoys::Shuffle { seed: _ }) {
+        warn_skipped(skipped_decoys, request.decoys);
+    }
     assert_eq!(stats.precursors_outside_mz_range, 0);
     stats.precursors_outside_mz_range = precursors_outside_mz_range;
     stats.digest = digest_elapsed;
@@ -1484,16 +1475,11 @@ mod tests {
         let long = Scratch::holding("long.fasta", &format!(">P1\n{}K\n", "A".repeat(80)));
 
         type Change = fn(&mut LibraryRequest<'_>);
-        let refused: [(&Path, Change, &str); 4] = [
+        let refused: [(&Path, Change, &str); 3] = [
             (
                 fasta.path(),
                 |request| request.prediction.min_intensity = 5.0,
                 "min_intensity",
-            ),
-            (
-                fasta.path(),
-                |request| request.decoys = Decoys::Shuffle { seed: 1 },
-                "shuffled decoys",
             ),
             (
                 fasta.path(),
@@ -1526,6 +1512,93 @@ mod tests {
                 .precursors,
             1
         );
+    }
+
+    /// One spectrum as a sink sees it: stripped, proforma, charge, decoy, group, mass.
+    type Seen = (String, String, i64, bool, usize, f64);
+
+    struct Shuffled(Arc<Mutex<Vec<Seen>>>);
+
+    impl LibrarySink for Shuffled {
+        fn header(&mut self, provenance: &LibraryProvenance) -> Result<()> {
+            let settings = provenance.settings.attributes();
+            assert_eq!(settings["decoys.method"], "shuffle");
+            assert_eq!(settings["decoys.seed"], "7");
+            assert_eq!(
+                settings["decoys.collision_policy"],
+                "retry_shuffle_then_skip_on_stripped_sequence_collision"
+            );
+            Ok(())
+        }
+
+        fn spectrum(&mut self, row: &SpectrumRow<'_>) -> Result<()> {
+            self.0.lock().expect("collector mutex poisoned").push((
+                row.stripped.to_string(),
+                row.proforma.to_string(),
+                row.charge,
+                row.decoy,
+                row.decoy_group.expect("decoys were asked for"),
+                row.neutral_mass,
+            ));
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Unlike a reversal, a shuffle can give two peptides one decoy. `GAAMK` and `GAMAK` leave a
+    /// single free order between them, so exactly one of the two may have a decoy.
+    #[test]
+    fn shuffled_decoys_are_unique_and_shared_by_every_form_and_charge() {
+        let fasta = Scratch::holding("anagrams.fasta", ">P1\nGAAMKSEMDLVK\n>P2\nGAMAKSLDMEVK\n");
+        let variable = ["M[UNIMOD:35]".to_string()];
+        let build = || {
+            let mut request = fasta_request(fasta.path());
+            request.decoys = Decoys::Shuffle { seed: 7 };
+            let (digestion, modifications, precursors) = request.fasta_mut();
+            digestion.min_length = 5;
+            modifications.variable = &variable;
+            modifications.max_variable = 1;
+            precursors.max_charge = 3;
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            stream_library(&request, Shuffled(Arc::clone(&seen))).unwrap();
+            let mut rows = std::mem::take(&mut *seen.lock().unwrap());
+            rows.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            rows
+        };
+        let rows = build();
+        assert_eq!(rows, build());
+
+        let (decoys, targets): (Vec<&Seen>, Vec<&Seen>) = rows.iter().partition(|row| row.3);
+        assert_eq!((targets.len(), decoys.len()), (16, 12));
+        let mut decoy_of: BTreeMap<&str, &str> = BTreeMap::new();
+        for (stripped, proforma, charge, _, group, mass) in &decoys {
+            let target = targets.iter().find(|row| row.4 == *group).unwrap();
+            assert_eq!(target.2, *charge);
+            assert!((target.5 - mass).abs() < 1e-6);
+            let shared = decoy_of.entry(&target.0).or_insert(stripped);
+            assert_eq!(shared, stripped);
+            assert!(targets.iter().all(|target| target.0 != *stripped));
+
+            let decoy = Peptide::parse(proforma).unwrap();
+            assert_eq!(decoy.sequence, *stripped);
+            assert!(stripped.starts_with(&target.0[..1]) && stripped.ends_with('K'));
+            assert_eq!(
+                decoy.mods.len(),
+                Peptide::parse(&target.1).unwrap().mods.len()
+            );
+            for (site, _) in &decoy.mods {
+                let Site::Residue(index) = site else {
+                    panic!("a residue modification became {site:?}");
+                };
+                assert_eq!(&stripped[*index..=*index], "M");
+            }
+        }
+        let distinct: std::collections::BTreeSet<&&str> = decoy_of.values().collect();
+        assert_eq!((decoy_of.len(), distinct.len()), (3, 3));
+        assert!(distinct.contains(&"GMAAK"));
     }
 
     /// A group ID names one precursor pair, so a peptide's modified forms and charge states each

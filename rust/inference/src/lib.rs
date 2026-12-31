@@ -7,6 +7,7 @@
 mod scratch;
 
 pub mod check;
+mod decoy;
 mod diann;
 pub mod library;
 pub mod mzspeclib;
