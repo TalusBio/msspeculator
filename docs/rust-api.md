@@ -296,6 +296,56 @@ numeric `msspeculator:decoy_group` attribute: one ID per target peptidoform and 
 modified forms and charge states are separate pairs. Collision-skipped pairs retain the ID on the
 target only; IDs are absent when decoys are off.
 
+## Predict a list of peptides
+
+`stream_peptide_library` predicts peptides the application already holds and hands each spectrum
+to a `LibrarySink`. `write_peptide_library` does the same from a TSV to an mzSpecLib file.
+
+```rust,no_run
+use msspeculator_core::peptide::Peptide;
+use msspeculator_inference::{
+    stream_peptide_library, BuiltinModel, DecoyMethod, GroupMembers, LibrarySink, ModelSource,
+    PeptideEntry, PeptideGroup, PeptideStreamOptions,
+};
+
+fn run(sink: impl LibrarySink) -> anyhow::Result<()> {
+    let entry = |proforma: &str| -> anyhow::Result<PeptideEntry> {
+        Ok(PeptideEntry {
+            peptide: Peptide::parse(proforma)?,
+            proteins: vec!["P1".to_string()],
+        })
+    };
+    let peptides = vec![
+        PeptideGroup { charge: 2, members: GroupMembers::Target(entry("PEC[UNIMOD:4]TIDEK")?) },
+        PeptideGroup { charge: 3, members: GroupMembers::Decoy(entry("LVNELTEFAK")?) },
+    ];
+    let stats = stream_peptide_library(
+        &PeptideStreamOptions {
+            model: ModelSource::Builtin(BuiltinModel::SmallV0),
+            ms_context: None,
+            min_intensity: 0.01,
+            max_fragments: None,
+            generate_decoys: true,
+            decoy_method: DecoyMethod::PseudoReverse,
+            decoy_seed: 42,
+            progress: None,
+        },
+        peptides,
+        sink,
+    )?;
+    println!("{} precursors", stats.precursors);
+    Ok(())
+}
+```
+
+A `PeptideGroup` is a target, a target with its decoy, or a decoy alone, at one charge. Groups are
+numbered from 1 in the order given, and that number is `SpectrumRow.decoy_group`.
+`generate_decoys` adds a decoy to each group that holds only a target. A TSV refuses a decoy whose
+group has no target, because there it means a mistyped group ID.
+
+Prediction runs on the calling thread, so this sink may borrow from the caller. The provenance
+records the input as `in_memory_peptides`, identified by a digest of the list.
+
 Use the CLI when its FASTA defaults and file formats are sufficient. Use the inference crate when
 the application needs the same throughput with its own model source, paths, or surrounding
 workflow. Use core when it owns batching and output itself.
