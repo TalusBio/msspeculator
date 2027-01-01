@@ -61,7 +61,7 @@ pub enum MzSpecLibError {
 }
 
 pub struct MzSpecLibSink<W: Write> {
-    writer: W,
+    pub(crate) writer: W,
     name: String,
     spectra: u64,
 }

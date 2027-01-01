@@ -929,10 +929,42 @@ pub fn stream_library<S: LibrarySink>(
     run_library(request, None, |_| Ok(sink)).map(|(stats, _)| stats)
 }
 
+/// A library file, compressed when its path ends in `.gz`.
+enum FileWriter<W: Write> {
+    Plain(W),
+    Gzip(flate2::write::GzEncoder<W>),
+}
+
+impl<W: Write> FileWriter<W> {
+    /// Write what ends the file. Dropping the encoder writes it too, but hides a failure.
+    fn finish(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(_) => Ok(()),
+            Self::Gzip(encoder) => encoder.try_finish(),
+        }
+    }
+}
+
+impl<W: Write> Write for FileWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(file) => file.write(bytes),
+            Self::Gzip(encoder) => encoder.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(file) => file.flush(),
+            Self::Gzip(encoder) => encoder.flush(),
+        }
+    }
+}
+
 /// The writer of whichever format the output path asks for.
 enum FileSink<W: Write> {
-    Diann(DiannSink<W>),
-    MzSpecLib(MzSpecLibSink<W>),
+    Diann(DiannSink<BufWriter<FileWriter<W>>>),
+    MzSpecLib(MzSpecLibSink<BufWriter<FileWriter<W>>>),
 }
 
 impl<W: Write + Send> LibrarySink for FileSink<W> {
@@ -953,10 +985,17 @@ impl<W: Write + Send> LibrarySink for FileSink<W> {
     }
 
     fn finish(&mut self) -> Result<(), WriteError> {
-        match self {
-            Self::Diann(sink) => Ok(sink.finish()?),
-            Self::MzSpecLib(sink) => Ok(sink.finish()?),
-        }
+        let writer = match self {
+            Self::Diann(sink) => {
+                sink.finish()?;
+                &mut sink.writer
+            }
+            Self::MzSpecLib(sink) => {
+                sink.finish()?;
+                &mut sink.writer
+            }
+        };
+        Ok(writer.get_mut().finish()?)
     }
 }
 
@@ -1015,15 +1054,12 @@ pub fn write_library(
         // A `.gz` suffix compresses in the writer thread rather than in a second pass, so the
         // uncompressed library never exists on disk; which is the whole point when a shard is
         // gigabytes and the scratch volume is not.
-        let stream: Box<dyn Write + Send> = if compressed {
-            Box::new(flate2::write::GzEncoder::new(
-                file,
-                flate2::Compression::default(),
-            ))
+        let writer = BufWriter::new(if compressed {
+            let level = flate2::Compression::default();
+            FileWriter::Gzip(flate2::write::GzEncoder::new(file, level))
         } else {
-            Box::new(file)
-        };
-        let writer = BufWriter::new(stream);
+            FileWriter::Plain(file)
+        });
         Ok(match format {
             LibraryFormat::DiannTsv => FileSink::Diann(DiannSink { writer }),
             LibraryFormat::MzSpecLib => FileSink::MzSpecLib(MzSpecLibSink::new(writer, &out_path)),
@@ -1533,6 +1569,46 @@ pub(crate) mod tests {
             matches!(error, StreamError::Library(LibraryError::MaxCharge(_))),
             "{error}"
         );
+    }
+
+    /// A disk that fills up on the last bytes.
+    #[test]
+    fn a_gzip_library_without_its_footer_is_an_error() {
+        struct Disk<'a> {
+            size: usize,
+            used: &'a Mutex<usize>,
+        }
+
+        impl Write for Disk<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let mut used = self.used.lock().unwrap();
+                if *used + bytes.len() > self.size {
+                    return Err(std::io::ErrorKind::StorageFull.into());
+                }
+                *used += bytes.len();
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // The result, and the size of the file once everything is dropped.
+        let write = |size| {
+            let used = Mutex::new(0);
+            let disk = Disk { size, used: &used };
+            let encoder = flate2::write::GzEncoder::new(disk, flate2::Compression::default());
+            let writer = BufWriter::new(FileWriter::Gzip(encoder));
+            let mut sink = FileSink::Diann(DiannSink { writer });
+            sink.header(&crate::provenance::tests::sample()).unwrap();
+            let finished = sink.finish();
+            drop(sink);
+            (finished, used.into_inner().unwrap())
+        };
+        let (finished, size) = write(usize::MAX);
+        finished.unwrap();
+        assert!(matches!(write(size - 1).0, Err(WriteError::Write(_))));
     }
 
     /// A FASTA identifier is free to contain a semicolon, and DIA-NN's separator is a property of
