@@ -917,7 +917,7 @@ fn queue_entries<'a>(
 /// # Errors
 ///
 /// [`StreamError::Sink`] holds what the sink returned, and [`StreamError::Library`] everything
-/// else. A length or charge the model cannot take is reported before the sink is first called.
+/// else. A length or charge outside the model's limits is reported before the sink is first called.
 ///
 /// # Panics
 ///
@@ -965,8 +965,8 @@ impl<W: Write + Send> LibrarySink for FileSink<W> {
 /// # Errors
 ///
 /// A build that fails before `file.out` is created leaves the old library as it is. One that fails
-/// later leaves a partial library, beside the sidecar of the old one. [`WriteError::Sidecar`] leaves
-/// a complete library, and the sidecar missing or partial.
+/// later leaves a partial library, beside the sidecar of the old one. [`WriteError::Sidecar`]
+/// leaves a complete library, and the sidecar missing, partial or still the old one.
 pub fn write_library(
     request: &LibraryRequest<'_>,
     file: &LibraryFile<'_>,
