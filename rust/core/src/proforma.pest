@@ -20,6 +20,8 @@ residue_set = @{ ('A'..'Z')+ }
 
 modification = { "[" ~ descriptor ~ "]" }
 descriptor = _{ unimod | formula | mass_delta }
+// A descriptor given on its own, without the brackets.
+lone_descriptor = { SOI ~ descriptor ~ EOI }
 unimod = @{ "UNIMOD:" ~ ASCII_DIGIT+ }
 mass_delta = @{ ("+" | "-") ~ ASCII_DIGIT+ ~ ("." ~ ASCII_DIGIT+)? }
 

@@ -58,7 +58,9 @@ pub enum NotationError {
         "expected a UNIMOD accession (\"UNIMOD:35\"), an elemental formula (\"Formula:H2O\"), or a \
          signed mass delta (\"+15.994915\")"
     )]
-    NotADescriptor,
+    NotADescriptor {
+        source: Box<pest::error::Error<Rule>>,
+    },
     /// No source for a zero, which is a number.
     #[error("isotope number {text} is not a positive 32-bit integer")]
     IsotopeNumber {
@@ -107,8 +109,8 @@ pub struct ModificationRule {
     pub spec: ModSpec,
 }
 
-fn parse(rule: Rule, input: &str) -> Result<Pair<'_, Rule>, NotationError> {
-    let mut parsed = ProFormaParser::parse(rule, input).map_err(Box::new)?;
+fn parse(rule: Rule, input: &str) -> Result<Pair<'_, Rule>, Box<pest::error::Error<Rule>>> {
+    let mut parsed = ProFormaParser::parse(rule, input)?;
     Ok(parsed.next().expect("a successful parse is not empty"))
 }
 
@@ -193,7 +195,10 @@ pub fn unimod_spec(accession: u32) -> Result<ModSpec, UnknownAccession> {
 }
 
 fn parse_modification(pair: Pair<'_, Rule>) -> Result<ModSpec, NotationError> {
-    debug_assert_eq!(pair.as_rule(), Rule::modification);
+    debug_assert!(matches!(
+        pair.as_rule(),
+        Rule::modification | Rule::lone_descriptor
+    ));
     let descriptor = pair.into_inner().next().expect("modification is empty");
     match descriptor.as_rule() {
         Rule::unimod => {
@@ -261,14 +266,8 @@ pub fn parse_descriptor(input: &str) -> Result<ModSpec, ProformaError> {
 }
 
 fn descriptor(input: &str) -> Result<ModSpec, NotationError> {
-    let bracketed = format!("[{input}]");
-    let pair = ProFormaParser::parse(Rule::modification, &bracketed)
-        .ok()
-        .and_then(|mut parsed| parsed.next())
-        // A prefix match leaves a tail: pest only anchors at the start without SOI/EOI, so
-        // "UNIMOD:4junk" would otherwise parse as accession 4 with the tail silently dropped.
-        .filter(|pair| pair.as_str().len() == bracketed.len())
-        .ok_or(NotationError::NotADescriptor)?;
+    let pair = parse(Rule::lone_descriptor, input)
+        .map_err(|source| NotationError::NotADescriptor { source })?;
     parse_modification(pair)
 }
 
@@ -482,6 +481,17 @@ fn site_rule(rule: Pair<'_, Rule>) -> Result<ModificationRule, NotationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lone_descriptor_keeps_the_parsers_error() {
+        assert!(parse_descriptor("UNIMOD:4").is_ok());
+        for input in ["UNIMOD:x", "UNIMOD:4junk", "[UNIMOD:4]", ""] {
+            let Err(ProformaError::Modification { source, .. }) = parse_descriptor(input) else {
+                panic!("{input:?} is no descriptor");
+            };
+            assert!(matches!(source, NotationError::NotADescriptor { .. }));
+        }
+    }
 
     /// A box around a cause would hide its type from a caller that walks the chain.
     #[test]
