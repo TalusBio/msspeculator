@@ -23,8 +23,9 @@ pub use check::{check_against, check_library, Difference, LibraryCheck};
 pub use error::{LibraryError, StreamError, WriteError};
 pub use library::{
     stream_library, write_library, LibraryFile, LibrarySink, LibraryStats, MzRangeError, Peak,
-    PrecursorMzRange, RuleError, SpectrumError, SpectrumRow, UnsupportedActivation,
+    PrecursorMzRange, RuleError, SpectrumError, SpectrumRow,
 };
+pub use msspeculator_core::artifact::UnsupportedActivation;
 pub use msspeculator_core::{
     Artifact, BuiltinModel, ModelSource, MsContext, Prediction, PreparedContext,
 };

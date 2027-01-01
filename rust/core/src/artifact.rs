@@ -55,7 +55,26 @@ pub enum ArtifactFormatError {
     #[error("d_model {d_model} does not split into {n_heads} heads")]
     Heads { d_model: usize, n_heads: usize },
     #[error(transparent)]
+    Activation(#[from] UnsupportedActivation),
+    #[error(transparent)]
     Tensor(#[from] TensorError),
+}
+
+/// An activation function the model code does not have.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("unsupported activation {name:?}; expected gelu, gelu_tanh, relu, or leaky_relu")]
+pub struct UnsupportedActivation {
+    pub name: String,
+}
+
+/// Whether the model code has the activation function `name`.
+pub fn check_activation(name: &str) -> Result<(), UnsupportedActivation> {
+    match name {
+        "gelu" | "gelu_tanh" | "relu" | "leaky_relu" => Ok(()),
+        other => Err(UnsupportedActivation {
+            name: other.to_string(),
+        }),
+    }
 }
 
 /// Why an artifact file cannot be loaded.
@@ -325,7 +344,8 @@ impl Artifact {
         Ok(artifact)
     }
 
-    /// Check every tensor against the metadata, so that prediction can index them without.
+    /// Check the activation, and every tensor against the metadata, so that prediction can rely on
+    /// both.
     fn check(&self) -> Result<(), ArtifactFormatError> {
         let Meta { config, vocab, .. } = &self.meta;
         let (d, heads, context) = (config.d_model, config.n_heads, config.context_dim);
@@ -335,6 +355,7 @@ impl Artifact {
                 n_heads: heads,
             });
         }
+        check_activation(&config.activation)?;
         self.check_shape("model.token_emb.weight", &[N_TOKENS as usize, d])?;
         self.check_shape("model.pos_emb.weight", &[config.max_len, d])?;
         let charges = config.max_charge.saturating_add(1);
@@ -612,9 +633,9 @@ mod tests {
         assert!(matches!(art.get2("w"), Err(TensorError::TooLarge { .. })));
     }
 
-    /// Predictions and fits index these without a check of their own.
+    /// Predictions and fits use these without a check of their own.
     #[test]
-    fn tensors_that_contradict_the_metadata_are_refused() {
+    fn a_model_that_cannot_run_as_its_metadata_says_is_refused() {
         let reload = |name: &str, art: Artifact| {
             let path = std::env::temp_dir().join(format!("msspeculator-{name}.safetensors"));
             art.save(&path).expect("writing the fixture");
@@ -661,6 +682,13 @@ mod tests {
             error,
             ArtifactFormatError::Heads { n_heads: 0, .. }
         ));
+
+        let mut art = bundled();
+        art.raw_meta["config"]["activation"] = "swish".into();
+        let error = reload("activation", art);
+        assert!(
+            matches!(error, ArtifactFormatError::Activation(refused) if refused.name == "swish")
+        );
     }
 
     /// What a layer one unit wide projects comes out in column order.

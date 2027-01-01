@@ -8,6 +8,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use msspeculator_core::artifact::{check_activation, UnsupportedActivation};
 use msspeculator_core::peptide::{
     IsotopeLabels, ModSpec, ModSpecError, Peptide, PeptideError, Site,
 };
@@ -115,13 +116,6 @@ pub struct LibraryFile<'a> {
     pub before_writing: Option<&'a dyn Fn(&LibraryProvenance)>,
 }
 
-/// An activation function the model code does not have.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("unsupported activation {name:?}; expected gelu, gelu_tanh, relu, or leaky_relu")]
-pub struct UnsupportedActivation {
-    pub name: String,
-}
-
 /// Apply a runtime activation override used for controlled inference benchmarks.
 /// The artifact remains unchanged on disk; only this loaded instance is modified.
 pub fn apply_activation_override(
@@ -129,14 +123,7 @@ pub fn apply_activation_override(
     activation: Option<&str>,
 ) -> Result<(), UnsupportedActivation> {
     if let Some(activation) = activation {
-        match activation {
-            "gelu" | "gelu_tanh" | "relu" | "leaky_relu" => {}
-            other => {
-                return Err(UnsupportedActivation {
-                    name: other.to_string(),
-                })
-            }
-        }
+        check_activation(activation)?;
         artifact.meta.config.activation = activation.to_string();
     }
     Ok(())

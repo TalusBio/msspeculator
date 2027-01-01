@@ -2,13 +2,13 @@
 
 use std::path::PathBuf;
 
-use msspeculator_core::artifact::{ArtifactError, LimitError};
+use msspeculator_core::artifact::{ArtifactError, LimitError, UnsupportedActivation};
 use msspeculator_core::builtin::HashFileError;
 use msspeculator_core::landmarks::LandmarkError;
 use msspeculator_core::peptide::PeptideError;
 use msspeculator_core::{ContextError, PredictError};
 
-use crate::library::{RuleError, SpectrumError, UnsupportedActivation};
+use crate::library::{RuleError, SpectrumError};
 use crate::mzspeclib::{MzSpecLibError, UnrepresentableValue};
 use crate::peptide_library::PeptideListError;
 use crate::proteome::FastaError;
