@@ -35,13 +35,13 @@ pub enum PeptideListError {
     #[error("peptide TSV line {line}")]
     Line {
         line: usize,
-        source: Box<PeptideRowError>,
+        source: PeptideRowError,
     },
     /// Counted from 1, like the decoy groups in the library.
     #[error("peptide group {group}")]
     Group {
         group: usize,
-        source: Box<PeptideRowError>,
+        source: PeptideRowError,
     },
     #[error("no peptides to predict")]
     NoPeptides,
@@ -144,10 +144,7 @@ fn group_rows<'a>(
     }
     let mut rows = Vec::with_capacity(groups.len());
     for (group, charge, PeptideEntry { peptide, proteins }, decoy) in entries(groups) {
-        let refused = |source| PeptideListError::Group {
-            group,
-            source: Box::new(source),
-        };
+        let refused = |source| PeptideListError::Group { group, source };
         check_mass(peptide).map_err(refused)?;
         let mut unnamed = false;
         proteins.each(&mut |name| unnamed |= name.is_empty());
@@ -266,10 +263,7 @@ fn read_table(
         source,
     })?;
     let mut lines = (1..).zip(BufReader::new(file).lines());
-    let refused = |line, source| PeptideListError::Line {
-        line,
-        source: Box::new(source),
-    };
+    let refused = |line, source| PeptideListError::Line { line, source };
     let (line_no, header) = lines.next().ok_or(PeptideListError::EmptyTable)?;
     let header = header.map_err(|source| refused(line_no, source.into()))?;
     let columns = Columns::find(&header)?;
@@ -725,7 +719,7 @@ mod tests {
             }
         }
         let refused_row = |row| match refusal(Source::Table(table(row).path())) {
-            PeptideListError::Line { line: 2, source } => *source,
+            PeptideListError::Line { line: 2, source } => source,
             other => panic!("{other}"),
         };
         let too_charged = [group(12, target(&nameless))];

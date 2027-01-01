@@ -37,7 +37,7 @@ pub enum PeptideError {
     MixedRoutes {
         site: Site,
         peptide: String,
-        modifications: [String; 2],
+        modifications: Box<[String; 2]>,
     },
     #[error("residue {residue} of {peptide} has {count} {element} atoms after its modifications")]
     NegativeAtoms {
@@ -181,7 +181,8 @@ impl ModSpec {
         }
     }
 
-    /// Monoisotopic delta in Da. Errors on an unresolvable name rather than contributing zero.
+    /// Monoisotopic delta in Da. Errors on an unknown accession, or a nuclide
+    /// without a mass, rather than contributing zero.
     pub fn delta_mass(&self) -> Result<f64, ModSpecError> {
         match self {
             ModSpec::MassOnly(m) => Ok(*m),
@@ -505,7 +506,7 @@ impl Peptide {
                     return Err(PeptideError::MixedRoutes {
                         site: *site,
                         peptide: self.modified_sequence(),
-                        modifications: [spec.render(), other.render()],
+                        modifications: Box::new([spec.render(), other.render()]),
                     });
                 }
             }
@@ -647,9 +648,7 @@ impl Peptide {
         out
     }
 
-    /// Parse the strict public modification language. Legacy named modifications remain
-    /// constructible through `Peptide::new` for prepared training data, but are not accepted
-    /// as user input.
+    /// Parse the strict public modification language.
     pub fn parse(s: &str) -> Result<Self, ProformaError> {
         crate::proforma::parse_peptide(s)
     }
@@ -1087,7 +1086,7 @@ mod tests {
             Peptide::parse("<13N>PEPTIDEK"),
             Err(ProformaError::Peptide {
                 input: "<13N>PEPTIDEK".to_string(),
-                source: Box::new(NotationError::UnsupportedLabel { label }),
+                source: NotationError::UnsupportedLabel { label },
             })
         );
         // The same delta is fine without a label: only labelling needs its composition.

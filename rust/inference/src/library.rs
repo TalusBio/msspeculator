@@ -921,7 +921,7 @@ fn queue_entries<'a>(
 ///
 /// # Panics
 ///
-/// When the sink does.
+/// When the sink does, or a model whose tensors do not fit each other.
 pub fn stream_library<S: LibrarySink>(
     request: &LibraryRequest<'_>,
     sink: S,
@@ -965,7 +965,8 @@ impl<W: Write + Send> LibrarySink for FileSink<W> {
 /// # Errors
 ///
 /// A build that fails before `file.out` is created leaves the old library as it is. One that fails
-/// later leaves a partial library, beside the sidecar of the old one.
+/// later leaves a partial library, beside the sidecar of the old one. [`WriteError::Sidecar`] leaves
+/// a complete library, and the sidecar missing or partial.
 pub fn write_library(
     request: &LibraryRequest<'_>,
     file: &LibraryFile<'_>,

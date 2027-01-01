@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use ndarray::{ArrayView1, ArrayView2, Axis};
 use safetensors::{SafeTensorError, SafeTensors};
 use serde::Deserialize;
 
@@ -381,20 +382,20 @@ impl Artifact {
         })
     }
 
-    pub fn get1(&self, name: &str) -> Result<ndarray::ArrayView1<'_, f32>, TensorError> {
+    pub fn get1(&self, name: &str) -> Result<ArrayView1<'_, f32>, TensorError> {
         let (shape, data) = self.raw(name)?;
         if shape.len() != 1 {
             return Err(rank_error(name, shape, 1));
         }
-        Ok(ndarray::ArrayView1::from(data.as_slice()))
+        Ok(ArrayView1::from(data.as_slice()))
     }
 
-    pub fn get2(&self, name: &str) -> Result<ndarray::ArrayView2<'_, f32>, TensorError> {
+    pub fn get2(&self, name: &str) -> Result<ArrayView2<'_, f32>, TensorError> {
         let (shape, data) = self.raw(name)?;
         if shape.len() != 2 {
             return Err(rank_error(name, shape, 2));
         }
-        let view = ndarray::ArrayView2::from_shape((shape[0], shape[1]), data.as_slice());
+        let view = ArrayView2::from_shape((shape[0], shape[1]), data.as_slice());
         // An empty tensor can name a side of any length.
         view.map_err(|source| TensorError::TooLarge {
             tensor: name.to_string(),
@@ -404,17 +405,25 @@ impl Artifact {
     }
 
     /// One row of a table, by an index that comes from the metadata.
-    pub fn row(&self, name: &str, row: i64) -> Result<ndarray::ArrayView1<'_, f32>, TensorError> {
-        let table = self.get2(name)?;
-        let rows = table.nrows();
-        match usize::try_from(row) {
-            Ok(index) if index < rows => Ok(table.index_axis_move(ndarray::Axis(0), index)),
-            _ => Err(TensorError::NoRow {
-                tensor: name.to_string(),
-                row,
-                rows,
-            }),
-        }
+    pub(crate) fn row(&self, name: &str, row: i64) -> Result<ArrayView1<'_, f32>, TensorError> {
+        table_row(self.get2(name)?, name, row)
+    }
+}
+
+/// [`Artifact::row`] of a table already at hand.
+pub(crate) fn table_row<'t>(
+    table: ArrayView2<'t, f32>,
+    name: &str,
+    row: i64,
+) -> Result<ArrayView1<'t, f32>, TensorError> {
+    let rows = table.nrows();
+    match usize::try_from(row) {
+        Ok(index) if index < rows => Ok(table.index_axis_move(Axis(0), index)),
+        _ => Err(TensorError::NoRow {
+            tensor: name.to_string(),
+            row,
+            rows,
+        }),
     }
 }
 

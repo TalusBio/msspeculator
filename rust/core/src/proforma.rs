@@ -30,22 +30,22 @@ pub enum ProformaError {
     #[error("invalid modified peptide {input:?}")]
     Peptide {
         input: String,
-        source: Box<NotationError>,
+        source: NotationError,
     },
     #[error("invalid PROSPECT modified sequence {input:?}")]
     Prospect {
         input: String,
-        source: Box<NotationError>,
+        source: NotationError,
     },
     #[error("invalid modification {input:?}")]
     Modification {
         input: String,
-        source: Box<NotationError>,
+        source: NotationError,
     },
     #[error("invalid modification rule {input:?}")]
     Rule {
         input: String,
-        source: Box<NotationError>,
+        source: NotationError,
     },
 }
 
@@ -256,7 +256,7 @@ fn parse_modification(pair: Pair<'_, Rule>) -> Result<ModSpec, NotationError> {
 pub fn parse_descriptor(input: &str) -> Result<ModSpec, ProformaError> {
     descriptor(input).map_err(|source| ProformaError::Modification {
         input: input.to_string(),
-        source: Box::new(source),
+        source,
     })
 }
 
@@ -275,7 +275,7 @@ fn descriptor(input: &str) -> Result<ModSpec, NotationError> {
 pub fn parse_peptide(input: &str) -> Result<Peptide, ProformaError> {
     peptide(input).map_err(|source| ProformaError::Peptide {
         input: input.to_string(),
-        source: Box::new(source),
+        source,
     })
 }
 
@@ -335,7 +335,7 @@ fn peptide(input: &str) -> Result<Peptide, NotationError> {
 pub fn parse_prospect_peptide(input: &str) -> Result<Peptide, ProformaError> {
     peptide(&insert_missing_nterm_separator(input)).map_err(|source| ProformaError::Prospect {
         input: input.to_string(),
-        source: Box::new(source),
+        source,
     })
 }
 
@@ -403,7 +403,7 @@ pub enum LibraryRule {
 pub fn parse_library_rule(input: &str) -> Result<LibraryRule, ProformaError> {
     library_rule(input).map_err(|source| ProformaError::Rule {
         input: input.to_string(),
-        source: Box::new(source),
+        source,
     })
 }
 
@@ -435,7 +435,7 @@ fn library_rule(input: &str) -> Result<LibraryRule, NotationError> {
 pub fn parse_modification_rule(input: &str) -> Result<ModificationRule, ProformaError> {
     modification_rule(input).map_err(|source| ProformaError::Rule {
         input: input.to_string(),
-        source: Box::new(source),
+        source,
     })
 }
 
@@ -482,6 +482,15 @@ fn site_rule(rule: Pair<'_, Rule>) -> Result<ModificationRule, NotationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A box around a cause would hide its type from a caller that walks the chain.
+    #[test]
+    fn the_cause_is_found_by_its_type() {
+        use std::error::Error;
+        let error = parse_peptide("PEPT[foo]K").unwrap_err();
+        let cause = error.source().unwrap().downcast_ref::<NotationError>();
+        assert!(matches!(cause, Some(NotationError::Syntax(_))));
+    }
 
     #[test]
     fn prospect_tolerance_is_the_missing_nterm_separator_and_nothing_else() {

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use ndarray::{s, Array1, Array2, Array3, ArrayBase, ArrayView1, Data, Ix1, Ix2};
 
-use crate::artifact::{Artifact, LimitError, TensorError};
+use crate::artifact::{table_row, Artifact, LimitError, TensorError};
 use crate::peptide::{Peptide, PeptideError};
 use crate::proforma::ProformaError;
 use crate::tokenize::{self, CTERM_IDX, FRAG_OFFSET, NTERM_IDX};
@@ -50,6 +50,9 @@ pub enum PredictError {
     #[error(transparent)]
     Tensor(#[from] TensorError),
 }
+
+/// One row per charge, from 0.
+const CHARGE_TABLE: &str = "model.charge_emb.weight";
 
 /// Why reshaping an array built here cannot fail.
 const SAME_SIZE: &str = "both shapes hold the same number of values";
@@ -404,18 +407,22 @@ impl<'a> Predictor<'a> {
             .as_ref()
             .ok_or(ContextError::NoAcquisitionEncoder)?;
         let idx = |list: &[String], name: &str| list.iter().position(|n| n == name).unwrap_or(0);
-        let mut ctx = Array1::zeros(self.art.get2("enc.inst_emb.weight")?.ncols());
-        for (table, row) in [
-            ("enc.inst_emb.weight", idx(&vocab.instruments, instrument)),
-            ("enc.det_emb.weight", idx(&vocab.detectors, detector)),
-            (
-                "enc.frag_emb.weight",
-                idx(&vocab.fragmentations, fragmentation),
-            ),
+        let inst = self.art.get2("enc.inst_emb.weight")?;
+        let det = self.art.get2("enc.det_emb.weight")?;
+        let frag = self.art.get2("enc.frag_emb.weight")?;
+        let mut ctx = Array1::zeros(inst.ncols());
+        let (inst_row, det_row, frag_row) = (
+            idx(&vocab.instruments, instrument),
+            idx(&vocab.detectors, detector),
+            idx(&vocab.fragmentations, fragmentation),
+        );
+        for (table, name, row) in [
+            (inst, "enc.inst_emb.weight", inst_row),
+            (det, "enc.det_emb.weight", det_row),
+            (frag, "enc.frag_emb.weight", frag_row),
         ] {
-            let embedding = self.art.row(table, row as i64)?;
             if row != 0 {
-                ctx = &ctx + &embedding;
+                ctx = &ctx + &table_row(table, name, row as i64)?;
             }
         }
         if let Some(e) = energy {
@@ -747,10 +754,11 @@ impl<'a> Predictor<'a> {
         let cfg = self.cfg();
         let d = cfg.d_model;
         let frag_pos = encoded.frag.nrows();
+        let charge_emb = self.art.get2(CHARGE_TABLE)?;
         let mut ce = Array2::<f32>::zeros((charges.len(), d));
         for (i, &charge) in charges.iter().enumerate() {
             cfg.check_charge(charge)?;
-            let embedding = self.art.row("model.charge_emb.weight", charge)?;
+            let embedding = table_row(charge_emb, CHARGE_TABLE, charge)?;
             ce.row_mut(i).assign(&embedding);
         }
 
@@ -810,6 +818,7 @@ impl<'a> Predictor<'a> {
             return Ok(Vec::new());
         }
         let cfg = self.cfg();
+        let charge_emb = self.art.get2(CHARGE_TABLE)?;
         for precursor in precursors {
             let BatchPrecursor {
                 peptide_index,
@@ -825,7 +834,7 @@ impl<'a> Predictor<'a> {
         let mut frag = Array2::<f32>::zeros((precursors.len() * frag_pos, d));
         let mut ccs_in = Array2::<f32>::zeros((precursors.len(), 2 * d));
         for (row_i, precursor) in precursors.iter().enumerate() {
-            let embedding = self.art.row("model.charge_emb.weight", precursor.charge)?;
+            let embedding = table_row(charge_emb, CHARGE_TABLE, precursor.charge)?;
             ccs_in
                 .slice_mut(s![row_i, 0..d])
                 .assign(&encoded.pooled.row(precursor.peptide_index));
