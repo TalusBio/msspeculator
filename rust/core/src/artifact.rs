@@ -3,11 +3,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use ndarray::{ArrayView1, ArrayView2, Axis};
+use ndarray::{ArrayView1, ArrayView2};
 use safetensors::{SafeTensorError, SafeTensors};
 use serde::Deserialize;
 
+use crate::chem::ION_TYPES;
+use crate::composition::N_ELEMENTS;
 use crate::peptide::Peptide;
+use crate::tokenize::N_TOKENS;
 
 /// Artifact schema this build reads.
 ///
@@ -49,6 +52,10 @@ pub enum ArtifactFormatError {
     Backbone { found: String },
     #[error("tensor {tensor} is not f32")]
     NotF32 { tensor: String },
+    #[error("d_model {d_model} does not split into {n_heads} heads")]
+    Heads { d_model: usize, n_heads: usize },
+    #[error(transparent)]
+    Tensor(#[from] TensorError),
 }
 
 /// Why an artifact file cannot be loaded.
@@ -74,7 +81,7 @@ pub struct ArtifactWriteError {
     pub error: SafeTensorError,
 }
 
-/// A tensor the model needs is not there, or not of the shape it is used with.
+/// A tensor is not there, or is not what the model's metadata says.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum TensorError {
     #[error("missing tensor {tensor}")]
@@ -85,19 +92,21 @@ pub enum TensorError {
         shape: Vec<usize>,
         expected: usize,
     },
-    #[error("tensor {tensor} is {width} wide, expected {expected}")]
-    Width {
+    #[error("tensor {tensor} is {shape:?}, expected {expected:?}")]
+    Shape {
         tensor: String,
-        width: usize,
-        expected: usize,
+        shape: Vec<usize>,
+        expected: Vec<usize>,
     },
-    /// The metadata names, or its limits allow, a row the table does not have.
-    #[error("tensor {tensor} has {rows} rows, and none for index {row}")]
+    #[error("{name:?} names row {row} of tensor {tensor}, which has {rows}; row 0 is unnamed")]
     NoRow {
         tensor: String,
+        name: String,
         row: i64,
         rows: usize,
     },
+    #[error("the acquisition context has {width} values, and this model takes {expected}")]
+    ContextWidth { width: usize, expected: usize },
     #[error("tensor {tensor} is {shape:?}, which is too large to address")]
     TooLarge {
         tensor: String,
@@ -307,11 +316,123 @@ impl Artifact {
             let data = le_f32(view.data());
             tensors.insert(name.to_string(), (view.shape().to_vec(), data));
         }
-        Ok(Self {
+        let artifact = Self {
             tensors,
             raw_meta,
             meta,
-        })
+        };
+        artifact.check()?;
+        Ok(artifact)
+    }
+
+    /// Check every tensor against the metadata, so that prediction can index them without.
+    fn check(&self) -> Result<(), ArtifactFormatError> {
+        let Meta { config, vocab, .. } = &self.meta;
+        let (d, heads, context) = (config.d_model, config.n_heads, config.context_dim);
+        if d.checked_rem(heads) != Some(0) {
+            return Err(ArtifactFormatError::Heads {
+                d_model: d,
+                n_heads: heads,
+            });
+        }
+        self.check_shape("model.token_emb.weight", &[N_TOKENS as usize, d])?;
+        self.check_shape("model.pos_emb.weight", &[config.max_len, d])?;
+        let charges = config.max_charge.saturating_add(1);
+        self.check_shape("model.charge_emb.weight", &[charges, d])?;
+        self.check_linear("model.comp_enc", d, N_ELEMENTS)?;
+        let frequencies = self.get1("model.mass_enc.0.freq")?.len();
+        self.check_linear("model.mass_enc.1", d, 2 * frequencies)?;
+        self.check_linear("model.mass_enc.3", d, d)?;
+        for layer in 0..config.n_layers {
+            let layer = format!("model.backbone.net.layers.{layer}");
+            let qkv = d.saturating_mul(3);
+            self.check_shape(&format!("{layer}.self_attn.in_proj_weight"), &[qkv, d])?;
+            self.check_shape(&format!("{layer}.self_attn.in_proj_bias"), &[qkv])?;
+            self.check_linear(&format!("{layer}.self_attn.out_proj"), d, d)?;
+            let hidden = d.saturating_mul(config.ff_mult);
+            self.check_linear(&format!("{layer}.linear1"), hidden, d)?;
+            self.check_linear(&format!("{layer}.linear2"), d, hidden)?;
+            for norm in ["norm1", "norm2"] {
+                self.check_shape(&format!("{layer}.{norm}.weight"), &[d])?;
+                self.check_shape(&format!("{layer}.{norm}.bias"), &[d])?;
+            }
+        }
+        for (head, inputs, outputs) in [
+            ("model.ms2_head", d, ION_TYPES.len()),
+            ("model.rt_head", d, 1),
+            ("model.ccs_head", d.saturating_mul(2), 1),
+        ] {
+            self.check_linear(&format!("{head}.0"), d, inputs)?;
+            self.check_linear(&format!("{head}.2"), outputs, d)?;
+        }
+        if context != 0 {
+            self.check_linear("model.ms_to_frag", d, context)?;
+            self.check_linear("model.chrom_to_rt", d, context)?;
+        }
+        if let Some(vocab) = vocab {
+            for (table, names) in [
+                ("enc.inst_emb.weight", &vocab.instruments),
+                ("enc.det_emb.weight", &vocab.detectors),
+                ("enc.frag_emb.weight", &vocab.fragmentations),
+            ] {
+                self.check_shape(table, &[names.len(), context])?;
+            }
+            self.check_linear("enc.energy_mlp.0", context, 1)?;
+            self.check_linear("enc.energy_mlp.2", context, context)?;
+        }
+        if self.has(SETUP_TABLE) || self.meta.ms_context_index.is_some() {
+            self.check_table(SETUP_TABLE, context, self.meta.ms_context_index.as_ref())?;
+        }
+        if self.has("runbook.emb.weight") {
+            for (table, width) in [
+                ("runbook.emb.weight", context),
+                ("runbook.log_scale.weight", 1),
+                ("runbook.shift.weight", 1),
+            ] {
+                self.check_table(table, width, self.meta.dataset_index.as_ref())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_shape(&self, name: &str, expected: &[usize]) -> Result<(), TensorError> {
+        let (shape, _) = self.raw(name)?;
+        if shape != expected {
+            return Err(TensorError::Shape {
+                tensor: name.to_string(),
+                shape: shape.clone(),
+                expected: expected.to_vec(),
+            });
+        }
+        Ok(())
+    }
+
+    fn check_linear(&self, name: &str, outputs: usize, inputs: usize) -> Result<(), TensorError> {
+        self.check_shape(&format!("{name}.weight"), &[outputs, inputs])?;
+        self.check_shape(&format!("{name}.bias"), &[outputs])
+    }
+
+    /// A table of any number of rows after the unnamed row 0, and the names of its rows.
+    fn check_table(
+        &self,
+        name: &str,
+        width: usize,
+        index: Option<&HashMap<String, i64>>,
+    ) -> Result<(), TensorError> {
+        let (shape, _) = self.raw(name)?;
+        let rows = shape.first().map_or(1, |rows| (*rows).max(1));
+        self.check_shape(name, &[rows, width])?;
+        for (row_name, &row) in index.into_iter().flatten() {
+            if row < 1 || row as usize >= rows {
+                return Err(TensorError::NoRow {
+                    tensor: name.to_string(),
+                    name: row_name.clone(),
+                    row,
+                    rows,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Write this artifact, tensors and metadata, to `path`.
@@ -337,29 +458,18 @@ impl Artifact {
     /// artifact holding two rows under one name. A new name appends, so a row already fitted
     /// keeps both its index and its weights.
     pub fn set_ms_context(&mut self, name: &str, context: &[f32]) -> Result<i64, TensorError> {
+        self.check_context(context.len())?;
         let mut index = self.meta.ms_context_index.clone().unwrap_or_default();
         // Row 0 is the unnamed setup and must stay zero: it is what an unnamed source gets, and
         // the Python encoder pins it with `padding_idx=0`.
-        let rows = match self.tensors.get(SETUP_TABLE) {
-            Some((shape, _)) if shape.len() != 2 => return Err(rank_error(SETUP_TABLE, shape, 2)),
-            Some((shape, _)) if shape[1] != context.len() => {
-                return Err(TensorError::Width {
-                    tensor: SETUP_TABLE.to_string(),
-                    width: shape[1],
-                    expected: context.len(),
-                })
-            }
-            Some((shape, _)) => shape[0],
-            None => 1,
-        };
-        let row = match index.get(name) {
-            Some(row) => *row as usize,
-            None => rows,
-        };
         let (shape, data) = self
             .tensors
             .entry(SETUP_TABLE.to_string())
             .or_insert_with(|| (vec![1, context.len()], vec![0.0; context.len()]));
+        let row = match index.get(name) {
+            Some(row) => *row as usize,
+            None => shape[0],
+        };
         if row >= shape[0] {
             data.resize((row + 1) * context.len(), 0.0);
             shape[0] = row + 1;
@@ -370,6 +480,15 @@ impl Artifact {
             serde_json::to_value(&index).expect("a map of names to integers is JSON");
         self.meta.ms_context_index = Some(index);
         Ok(row as i64)
+    }
+
+    /// Whether the model takes an acquisition context of `width` values.
+    pub(crate) fn check_context(&self, width: usize) -> Result<(), TensorError> {
+        let expected = self.meta.config.context_dim;
+        if width != expected {
+            return Err(TensorError::ContextWidth { width, expected });
+        }
+        Ok(())
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -403,28 +522,6 @@ impl Artifact {
             source,
         })
     }
-
-    /// One row of a table, by an index that comes from the metadata.
-    pub(crate) fn row(&self, name: &str, row: i64) -> Result<ArrayView1<'_, f32>, TensorError> {
-        table_row(self.get2(name)?, name, row)
-    }
-}
-
-/// [`Artifact::row`] of a table already at hand.
-pub(crate) fn table_row<'t>(
-    table: ArrayView2<'t, f32>,
-    name: &str,
-    row: i64,
-) -> Result<ArrayView1<'t, f32>, TensorError> {
-    let rows = table.nrows();
-    match usize::try_from(row) {
-        Ok(index) if index < rows => Ok(table.index_axis_move(Axis(0), index)),
-        _ => Err(TensorError::NoRow {
-            tensor: name.to_string(),
-            row,
-            rows,
-        }),
-    }
 }
 
 /// One row per named acquisition setup.
@@ -442,40 +539,18 @@ fn rank_error(name: &str, shape: &[usize], expected: usize) -> TensorError {
 mod tests {
     use super::*;
     use crate::builtin::{load_builtin, BuiltinModel};
-    use crate::{predict, predict_precursors, Precursor, Predictor, PreparedContext};
+    use crate::Predictor;
 
-    /// The smallest file `load` accepts: the version and backbone gates, and one tensor so the
-    /// file is not empty. Named-setup behaviour is about the metadata and one table, so the rest
-    /// of a real artifact would only be noise here.
-    fn minimal(name: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!("msspeculator-{name}.safetensors"));
-        let meta = serde_json::json!({
-            "format_version": FORMAT_VERSION,
-            "config": {"backbone": "transformer", "d_model": 4, "n_layers": 1, "n_heads": 1,
-                       "ff_mult": 2, "activation": "gelu", "max_len": 8, "max_charge": 4,
-                       "n_ion": 4, "context_dim": 3},
-            "norm": {"rt_mean": 0.0, "rt_std": 1.0, "ccs_mean": 0.0, "ccs_std": 1.0},
-            // A key this build does not model, to prove a write does not drop it.
-            "provenance": "test",
-        });
-        let info = HashMap::from([("msspeculator".to_string(), meta.to_string())]);
-        let data = vec![0.0f32; 4];
-        let view = F32View {
-            shape: &[4],
-            data: &data,
-        };
-        safetensors::serialize_to_file([("model.rt_head.0.bias", view)], Some(info), &path)
-            .expect("writing the fixture");
-        path
+    fn bundled() -> Artifact {
+        load_builtin(BuiltinModel::SmallV0).artifact
     }
 
     #[test]
     fn a_named_setup_survives_a_write_and_read() {
-        let path = minimal("named-setup");
-        let mut art = Artifact::load(&path).expect("loading the fixture");
+        let mut art = bundled();
+        let context: Vec<f32> = (0..16u8).map(f32::from).collect();
         assert_eq!(
-            art.set_ms_context("Evosep60SPD_heron", &[1.0, 2.0, 3.0])
-                .unwrap(),
+            art.set_ms_context("Evosep60SPD_heron", &context).unwrap(),
             1
         );
 
@@ -486,78 +561,106 @@ mod tests {
         let index = reloaded.meta.ms_context_index.as_ref().expect("index");
         assert_eq!(index["Evosep60SPD_heron"], 1);
         let table = reloaded.get2("enc.setup_emb.weight").unwrap();
-        assert_eq!(table.shape(), [2, 3]);
+        assert_eq!(table.shape(), [2, 16]);
         // Row 0 stays the unnamed setup, and a metadata key this build ignores stays put.
-        assert_eq!(table.row(0).to_vec(), vec![0.0, 0.0, 0.0]);
-        assert_eq!(table.row(1).to_vec(), vec![1.0, 2.0, 3.0]);
-        assert_eq!(reloaded.raw_meta["provenance"], "test");
+        assert_eq!(table.row(0).to_vec(), vec![0.0; 16]);
+        assert_eq!(table.row(1).to_vec(), context);
+        assert!(reloaded.raw_meta["provenance"].is_object());
     }
 
     #[test]
     fn refitting_a_setup_replaces_its_row_rather_than_adding_one() {
-        let path = minimal("refit-setup");
-        let mut art = Artifact::load(&path).unwrap();
-        art.set_ms_context("heron", &[1.0, 1.0, 1.0]).unwrap();
-        art.set_ms_context("cyspat", &[2.0, 2.0, 2.0]).unwrap();
+        let mut art = bundled();
+        art.set_ms_context("heron", &[1.0; 16]).unwrap();
+        art.set_ms_context("cyspat", &[2.0; 16]).unwrap();
 
-        assert_eq!(art.set_ms_context("heron", &[9.0, 9.0, 9.0]).unwrap(), 1);
+        assert_eq!(art.set_ms_context("heron", &[9.0; 16]).unwrap(), 1);
         let table = art.get2("enc.setup_emb.weight").unwrap();
-        assert_eq!(table.shape(), [3, 3]);
-        assert_eq!(table.row(1).to_vec(), vec![9.0, 9.0, 9.0]);
-        assert_eq!(table.row(2).to_vec(), vec![2.0, 2.0, 2.0]); // untouched by the refit
+        assert_eq!(table.shape(), [3, 16]);
+        assert_eq!(table.row(1).to_vec(), vec![9.0; 16]);
+        assert_eq!(table.row(2).to_vec(), vec![2.0; 16]); // untouched by the refit
     }
 
     #[test]
     fn a_context_of_the_wrong_width_is_refused() {
-        let path = minimal("wrong-width");
-        let mut art = Artifact::load(&path).unwrap();
-        art.set_ms_context("heron", &[1.0, 1.0, 1.0]).unwrap();
-        let refused = TensorError::Width {
-            tensor: SETUP_TABLE.to_string(),
-            width: 3,
-            expected: 2,
+        let mut art = bundled();
+        let refused = TensorError::ContextWidth {
+            width: 2,
+            expected: 16,
         };
-        assert_eq!(art.set_ms_context("cyspat", &[1.0, 1.0]), Err(refused));
+        assert_eq!(
+            art.set_ms_context("cyspat", &[1.0, 1.0]),
+            Err(refused.clone())
+        );
+        let context = ndarray::Array1::zeros(2);
+        let shift = Predictor::new(&art).context_shift(context.view());
+        assert_eq!(shift, Err(refused));
     }
 
     /// The container format accepts it, since it holds no bytes.
     #[test]
     fn an_empty_tensor_too_large_to_address_is_refused() {
-        let mut art = Artifact::load(minimal("too-large")).unwrap();
+        let mut art = bundled();
         let empty = (vec![0, usize::MAX], Vec::new());
         art.tensors.insert("w".to_string(), empty);
         assert!(matches!(art.get2("w"), Err(TensorError::TooLarge { .. })));
     }
 
+    /// Predictions and fits index these without a check of their own.
     #[test]
-    fn a_row_the_table_does_not_have_is_an_error() {
-        let mut art = load_builtin(BuiltinModel::SmallV0).artifact;
-        let (shape, data) = art.tensors.get_mut("model.charge_emb.weight").unwrap();
-        shape[0] = 2;
-        data.truncate(2 * shape[1]);
-        let refused = |row| TensorError::NoRow {
-            tensor: "model.charge_emb.weight".to_string(),
-            row,
-            rows: 2,
+    fn tensors_that_contradict_the_metadata_are_refused() {
+        let reload = |name: &str, art: Artifact| {
+            let path = std::env::temp_dir().join(format!("msspeculator-{name}.safetensors"));
+            art.save(&path).expect("writing the fixture");
+            match Artifact::load(&path) {
+                Ok(_) => panic!("{name} loads"),
+                Err(ArtifactError::Format { source, .. }) => source,
+                Err(error) => panic!("{name}: {error}"),
+            }
         };
-        // A library build goes through the batched path, one prediction through the other.
-        let peptide = Peptide::new("PEPTIDEK".to_string(), Vec::new());
-        let context = PreparedContext::new(&art, None, None).unwrap();
-        let precursors = [Precursor {
-            peptide: &peptide,
-            charge: 3,
-        }];
-        let batched = predict_precursors(&art, &precursors, &context, 0.0).err();
-        assert_eq!(batched, Some(refused(3).into()));
-        let single = predict(&art, "PEPTIDEK", 3, None, None, 0.0).err();
-        assert_eq!(single, Some(refused(3).into()));
-        assert_eq!(art.row("model.charge_emb.weight", -1), Err(refused(-1)));
+
+        for (name, tensor, shape) in [
+            ("charges", "model.charge_emb.weight", vec![2, 64]),
+            ("affine", "runbook.log_scale.weight", vec![42, 0]),
+            ("rt-head", "model.rt_head.2.weight", vec![0, 64]),
+        ] {
+            let mut art = bundled();
+            let values = vec![0.0; shape.iter().product()];
+            art.tensors.insert(tensor.to_string(), (shape, values));
+            let ArtifactFormatError::Tensor(error) = reload(name, art) else {
+                panic!("{name}");
+            };
+            assert!(
+                matches!(&error, TensorError::Shape { tensor: t, .. } if t == tensor),
+                "{error}"
+            );
+        }
+
+        for (name, index) in [("ms_context_index", -1), ("dataset_index", 42)] {
+            let mut art = bundled();
+            art.raw_meta[name] = serde_json::json!({ "heron": index });
+            let ArtifactFormatError::Tensor(error) = reload(name, art) else {
+                panic!("{name}");
+            };
+            assert!(
+                matches!(error, TensorError::NoRow { row, .. } if row == index),
+                "{error}"
+            );
+        }
+
+        let mut art = bundled();
+        art.raw_meta["config"]["n_heads"] = 0.into();
+        let error = reload("heads", art);
+        assert!(matches!(
+            error,
+            ArtifactFormatError::Heads { n_heads: 0, .. }
+        ));
     }
 
     /// What a layer one unit wide projects comes out in column order.
     #[test]
     fn a_layer_one_unit_wide_batches_like_single_peptides() {
-        let mut art = load_builtin(BuiltinModel::SmallV0).artifact;
+        let mut art = bundled();
         let d = art.meta.config.d_model;
         let layer = "model.backbone.net.layers.0";
         for (name, shape) in [
