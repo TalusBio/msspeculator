@@ -329,7 +329,7 @@ impl Artifact {
     fn check(&self) -> Result<(), ArtifactFormatError> {
         let Meta { config, vocab, .. } = &self.meta;
         let (d, heads, context) = (config.d_model, config.n_heads, config.context_dim);
-        if d.checked_rem(heads) != Some(0) {
+        if d == 0 || d.checked_rem(heads) != Some(0) {
             return Err(ArtifactFormatError::Heads {
                 d_model: d,
                 n_heads: heads,
@@ -358,6 +358,7 @@ impl Artifact {
             }
         }
         for (head, inputs, outputs) in [
+            ("model.ms2_head", d, config.n_ion),
             ("model.ms2_head", d, ION_TYPES.len()),
             ("model.rt_head", d, 1),
             ("model.ccs_head", d.saturating_mul(2), 1),
@@ -384,12 +385,13 @@ impl Artifact {
         if self.has(SETUP_TABLE) || self.meta.ms_context_index.is_some() {
             self.check_table(SETUP_TABLE, context, self.meta.ms_context_index.as_ref())?;
         }
-        for (table, width) in [
+        let runbook = [
             ("runbook.emb.weight", context),
             ("runbook.log_scale.weight", 1),
             ("runbook.shift.weight", 1),
-        ] {
-            if self.meta.has_runbook || self.has(table) {
+        ];
+        if self.meta.has_runbook || runbook.iter().any(|(table, _)| self.has(table)) {
+            for (table, width) in runbook {
                 self.check_table(table, width, self.meta.dataset_index.as_ref())?;
             }
         }

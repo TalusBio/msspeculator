@@ -54,5 +54,7 @@ def test_fragments_that_do_not_exist_raise_value_error():
             rs.fragment_mz(residues, "b", ordinal, 1)
     with pytest.raises(ValueError):
         rs.bucket_fragment_mz(np.ones((2, 3)), np.array([2]))
+    with pytest.raises(ValueError):
+        rs.collate([rs.Peptide("PEPTIDE")], [2, 3])
     assert rs.bucket_fragment_mz(np.ones((1, 0)), np.array([2]))[0].shape == (1, 0, 4)
     assert rs.ms2_target_shape(0) == (0, 4)

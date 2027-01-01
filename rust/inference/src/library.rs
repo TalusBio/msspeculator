@@ -273,8 +273,9 @@ pub struct SpectrumRow<'a> {
 /// sink writes, so the sink is moved into the writer thread. A sink that cannot cross that move
 /// would serialize the two halves of the job against each other.
 ///
-/// An error ends the build, whether from the sink or not: the sink is not called again, not even
-/// to finish. [`stream_library`] returns the sink's own as [`StreamError::Sink`].
+/// An error ends the build, and the sink is not finished. After its own error, which
+/// [`stream_library`] returns as [`StreamError::Sink`], it is not called again; after another, it
+/// can still get spectra that were already predicted.
 pub trait LibrarySink: Send {
     /// [`Infallible`](std::convert::Infallible) for a sink that cannot fail.
     type Error: std::error::Error + Send + 'static;
@@ -1043,16 +1044,16 @@ pub fn write_library(
     // check in `run_library` happens before this runs. A typo in a regeneration command must not
     // destroy the library it was meant to replace.
     let make_sink = move |provenance: &LibraryProvenance| {
-        // Last look at the old file. Anything the caller wants to say about what it is replacing
-        // has to be said here, one statement before it stops existing.
-        if let Some(report) = before_writing {
-            report(provenance);
-        }
         // Asked before the file is created, because `File::create` truncates and a provenance
         // this format cannot carry is a run that fails either way. The sink asks again; this is
         // the copy that runs while the old library still exists.
         if format == LibraryFormat::MzSpecLib {
             check_representable(provenance)?;
+        }
+        // Last look at the old file. Anything the caller wants to say about what it is replacing
+        // has to be said here, one statement before it stops existing.
+        if let Some(report) = before_writing {
+            report(provenance);
         }
         let file = File::create(&out_path).map_err(|source| WriteError::Create {
             path: out_path.clone(),

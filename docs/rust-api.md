@@ -216,7 +216,7 @@ Resolving the expected side is the whole cost: it hashes the source file, which 
 and a file-backed model. A caller that already holds the settings it is about to write should
 call `check_against(&library_path, None, &settings)` and pay for neither. That is what
 `write_library`'s `before_writing` hook is for, and what the command-line interface uses: it
-receives the `LibraryProvenance` about to be written, after everything that can fail has run and
+receives the `LibraryProvenance` about to be written, after everything that can refuse the options has run and
 before the output file is created, so a rebuild compares against exactly its own settings without
 reading anything twice.
 

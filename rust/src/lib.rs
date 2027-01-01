@@ -251,6 +251,13 @@ fn collate<'py>(
     peptides: Vec<PyRef<'py, Peptide>>,
     charges: Vec<i64>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    if peptides.len() != charges.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "{} peptides with {} charges",
+            peptides.len(),
+            charges.len()
+        )));
+    }
     let core_peptides: Vec<CorePeptide> = peptides.iter().map(|p| p.inner.clone()).collect();
     let a = tokenize::collate(&core_peptides, &charges).map_err(to_pyerr)?;
     let d = PyDict::new_bound(py);
@@ -352,8 +359,8 @@ fn bucket_fragment_mz<'py>(
     Ok((mz.into_pyarray_bound(py), pmz.into_pyarray_bound(py)))
 }
 
-/// Cell a fragment occupies on the MS2 target grid: `(site, ion_column)`, or `None` if the ion
-/// does not exist for a peptide of that length.
+/// Cell a fragment occupies on the MS2 target grid: `(site, ion_column)`. Raises `ValueError` if
+/// the ion does not exist for a peptide of that length.
 ///
 /// The mapping the preparation ETL fills the grid with. Exposed so a Python reader of a vendored
 /// spectrum lands on the same cells the Rust doctor does; recomputing the site from an ordinal by

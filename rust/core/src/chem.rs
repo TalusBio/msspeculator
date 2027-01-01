@@ -113,11 +113,11 @@ pub fn fragment_mz_matrix(rm: &[f64]) -> Vec<Vec<f64>> {
         acc += m;
         *p = acc;
     }
-    let total = prefix[n - 1];
+    let total = acc;
     let mut out = Vec::with_capacity(n.saturating_sub(1));
     // Row i is the site after residue i+1: b ordinal i+1, y ordinal L-1-i (ordinals assigned
     // by the caller). prefix[i] = sum residues 0..=i.
-    for &pfx in &prefix[..n - 1] {
+    for &pfx in &prefix[..n.saturating_sub(1)] {
         let b_neutral = pfx;
         let y_neutral = total - pfx + H2O;
         let mut row = Vec::with_capacity(ION_TYPES.len());
