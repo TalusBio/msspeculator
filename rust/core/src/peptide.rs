@@ -50,7 +50,7 @@ pub enum PeptideError {
         residue: usize,
         peptide: String,
         element: &'static str,
-        count: i32,
+        count: i64,
     },
     #[error(transparent)]
     Modification(#[from] ModSpecError),
@@ -213,7 +213,7 @@ impl ModSpec {
     /// # Errors
     ///
     /// For a mass-only delta, which has no composition to count, and for an unknown accession.
-    pub fn element_count(&self, element: &str) -> Result<i32, ModSpecError> {
+    pub fn element_count(&self, element: &str) -> Result<i64, ModSpecError> {
         let composition = match self {
             ModSpec::Unimod { accession, .. } => &crate::unimod::require(*accession)?.comp,
             ModSpec::Formula { composition, .. } => composition,
@@ -235,7 +235,7 @@ impl ModSpec {
             .counts
             .iter()
             .filter(|(symbol, count)| symbol == element || (symbol == light && *count < 0))
-            .map(|(_, count)| count)
+            .map(|(_, count)| i64::from(*count))
             .sum())
     }
 
@@ -372,7 +372,7 @@ impl IsotopeLabel {
     /// Atoms of this element in the terminal water that residue masses leave out, as
     /// (N-terminal, C-terminal). All of it is C-terminal: fragment m/z puts the whole H2O in
     /// every y ion and none in b ions (b = residues + charge protons).
-    fn terminal_counts(self) -> (i32, i32) {
+    fn terminal_counts(self) -> (i64, i64) {
         match self {
             IsotopeLabel::Carbon13 | IsotopeLabel::Nitrogen15 => (0, 0),
             IsotopeLabel::Oxygen18 => (0, 1),
@@ -541,7 +541,7 @@ impl Peptide {
             let counts = self.label_counts(label)?;
             assert_eq!(counts.len(), rm.len());
             for (mass, count) in rm.iter_mut().zip(counts) {
-                *mass += f64::from(count) * shift;
+                *mass += count as f64 * shift;
             }
         }
         Ok(rm)
@@ -562,7 +562,7 @@ impl Peptide {
     ///
     /// On an unsupported residue, a modification without a composition, or a residue whose
     /// modifications would take its atom count below zero.
-    pub fn label_counts(&self, label: IsotopeLabel) -> Result<Vec<i32>, PeptideError> {
+    pub fn label_counts(&self, label: IsotopeLabel) -> Result<Vec<i64>, PeptideError> {
         let element = crate::composition::ELEMENTS
             .iter()
             .position(|symbol| *symbol == label.element())
@@ -572,7 +572,7 @@ impl Peptide {
             let composition = chem::residue_element_comp(aa).ok_or(UnsupportedResidue {
                 residue: char::from(aa),
             })?;
-            counts.push(i32::from(composition[element]));
+            counts.push(i64::from(composition[element]));
         }
         if counts.is_empty() {
             return Err(PeptideError::Empty);
@@ -1015,6 +1015,22 @@ mod tests {
             peptide.label_counts(IsotopeLabel::Carbon13).unwrap(),
             [3, 1]
         );
+    }
+
+    #[test]
+    fn atoms_past_32_bits_are_counted_and_not_encoded() {
+        let formula = format!("C{0}C{0}", i32::MAX);
+        let peptide =
+            crate::proforma::parse_peptide(&format!("<13C>AC[Formula:{formula}]")).unwrap();
+        let carbons = 2 * i64::from(i32::MAX);
+        assert_eq!(
+            peptide.label_counts(IsotopeLabel::Carbon13).unwrap(),
+            [3, 3 + carbons]
+        );
+        let (_, modification) = &peptide.mods[0];
+        assert!(matches!(modification, ModSpec::Formula { composition, .. }
+            if composition.element_comp()
+                == Err(CompositionError::CountTooLarge { element: "C", count: carbons })));
     }
 
     /// Modification atoms are labelled too, but only those of unspecified isotope: TMT6plex
