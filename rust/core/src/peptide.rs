@@ -28,6 +28,12 @@ pub enum PeptideError {
     UnsupportedResidue(#[from] UnsupportedResidue),
     #[error("mod site {index} out of range for length {length}")]
     SiteOutOfRange { index: usize, length: usize },
+    #[error("column {column} for mod site {site:?} exceeds token width {width}")]
+    TokenWidth {
+        site: Site,
+        column: usize,
+        width: usize,
+    },
     #[error(
         "site {site:?} of {peptide} carries both a composition-routed modification and a \
          mass-routed delta ([{}] and [{}]); a single site has one encoder route and therefore \

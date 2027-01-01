@@ -65,10 +65,6 @@ fn site_column(site: &Site, seq_len: usize) -> usize {
 /// [`Peptide::validate_mod_specs`] for why there is no correct silent behavior. `mod_has_composition` is
 /// one boolean per column and both runtimes route the whole column on it, so the loser's
 /// channel would simply never reach the model.
-///
-/// # Panics
-///
-/// When `tok_len` is too small for a modified peptide.
 pub fn mod_arrays<P: Borrow<Peptide>>(
     peptides: &[P],
     tok_len: usize,
@@ -96,10 +92,13 @@ pub fn mod_arrays<P: Borrow<Peptide>>(
                 }
             }
             let col = site_column(site, n);
-            assert!(
-                col < tok_len,
-                "column {col} for mod site {site:?} exceeds token width {tok_len}"
-            );
+            if col >= tok_len {
+                return Err(PeptideError::TokenWidth {
+                    site: *site,
+                    column: col,
+                    width: tok_len,
+                });
+            }
             mod_mass[[i, col]] += spec.delta_mass()? as f32;
             mod_present[[i, col]] = true;
             if let Some(ec) = spec.element_comp()? {
@@ -231,6 +230,14 @@ mod tests {
         for k in 0..N_ELEMENTS {
             assert_eq!(a.mod_comp[[0, col, k]], 0.0);
         }
+    }
+
+    #[test]
+    fn a_token_width_without_room_for_a_modification_is_an_error() {
+        let peptide = Peptide::new("AC".into(), vec![(Site::CTerm, ModSpec::MassOnly(1.0))]);
+        assert!(mod_arrays(std::slice::from_ref(&peptide), 4).is_ok());
+        let refused = mod_arrays(&[peptide], 3).err();
+        assert!(matches!(refused, Some(PeptideError::TokenWidth { .. })));
     }
 
     #[test]

@@ -451,6 +451,22 @@ mod tests {
             .is_empty());
     }
 
+    #[test]
+    fn a_precursor_of_no_peptide_in_the_batch_is_refused() {
+        let artifact = load_source(ModelSource::Builtin(BuiltinModel::SmallV0))
+            .unwrap()
+            .artifact;
+        let predictor = Predictor::new(&artifact);
+        let peptide = peptide::Peptide::new("PEPTIDEK".into(), Vec::new());
+        let encoded = predictor.encode_batch(&[peptide]).unwrap();
+        let precursor = model::BatchPrecursor {
+            peptide_index: 1,
+            charge: 2,
+        };
+        let refused = predictor.predict_batch_precursors(&encoded, &[precursor], None);
+        assert!(matches!(refused, Err(PredictError::NoPeptide { .. })));
+    }
+
     /// A global isotope label moves every m/z and nothing the model predicts: retention,
     /// collision cross section and fragment intensities are the natural twin's.
     #[test]

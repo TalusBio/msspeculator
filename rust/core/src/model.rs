@@ -47,6 +47,8 @@ pub enum PredictError {
     EmptyBatch,
     #[error("batch prediction requires peptides of one shared length")]
     MixedLengths,
+    #[error("precursor names peptide {peptide_index} of a batch of {batch}")]
+    NoPeptide { peptide_index: usize, batch: usize },
     #[error(transparent)]
     Tensor(#[from] TensorError),
 }
@@ -803,10 +805,6 @@ impl<'a> Predictor<'a> {
     ///
     /// Each precursor names its peptide by row in `encoded`, so a peptide is encoded once
     /// however many of its charges are requested, and a charge nobody requested is never run.
-    ///
-    /// # Panics
-    ///
-    /// When a precursor names a row `encoded` does not have.
     pub fn predict_batch_precursors(
         &self,
         encoded: &EncodedPeptideBatch,
@@ -824,10 +822,12 @@ impl<'a> Predictor<'a> {
                 peptide_index,
                 charge,
             } = *precursor;
-            assert!(
-                peptide_index < batch,
-                "precursor names peptide {peptide_index} of a batch of {batch}"
-            );
+            if peptide_index >= batch {
+                return Err(PredictError::NoPeptide {
+                    peptide_index,
+                    batch,
+                });
+            }
             cfg.check_charge(charge)?;
         }
 
