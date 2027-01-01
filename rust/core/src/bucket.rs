@@ -16,6 +16,8 @@ use crate::tokenize::{self, AA_OFFSET, CTERM_IDX, NTERM_IDX, PAD_IDX};
 pub enum BucketError {
     #[error("peptide of length {peptide} in a bucket of length {bucket}")]
     Length { peptide: usize, bucket: usize },
+    #[error("{peptides} peptides with {charges} charges")]
+    Charges { peptides: usize, charges: usize },
     #[error(transparent)]
     Peptide(#[from] PeptideError),
 }
@@ -42,6 +44,16 @@ pub fn bucket_arrays(
     length: usize,
 ) -> Result<BucketArrays, BucketError> {
     let b = peptides.len();
+    check_charges(b, charges.len())?;
+    // Before `length` sizes an array.
+    for peptide in peptides {
+        if peptide.sequence.len() != length {
+            return Err(BucketError::Length {
+                peptide: peptide.sequence.len(),
+                bucket: length,
+            });
+        }
+    }
     // N/C-term tokens are mandatory: 2 extra columns, residues start at index 1.
     let extra = 2;
     let off = crate::tokenize::FRAG_OFFSET;
@@ -50,12 +62,6 @@ pub fn bucket_arrays(
     let mut residue_mass = Array2::<f64>::zeros((b, length));
     for i in 0..b {
         let s = peptides[i].sequence.as_bytes();
-        if s.len() != length {
-            return Err(BucketError::Length {
-                peptide: s.len(),
-                bucket: length,
-            });
-        }
         tokens[[i, 0]] = NTERM_IDX;
         tokens[[i, 1 + length]] = CTERM_IDX;
         for j in 0..length {
@@ -87,8 +93,9 @@ pub fn bucket_arrays(
 pub fn bucket_fragment_mz(
     residue_mass: &Array2<f64>,
     charge: &Array1<i64>,
-) -> (Array3<f64>, Array1<f64>) {
+) -> Result<(Array3<f64>, Array1<f64>), BucketError> {
     let b = residue_mass.nrows();
+    check_charges(b, charge.len())?;
     let l = residue_mass.ncols();
     let n_ion = ION_TYPES.len();
     let sites = l.saturating_sub(1);
@@ -113,7 +120,14 @@ pub fn bucket_fragment_mz(
         }
         pmz[r] = (total + H2O + charge[r] as f64 * PROTON) / charge[r] as f64;
     }
-    (mz, pmz)
+    Ok((mz, pmz))
+}
+
+fn check_charges(peptides: usize, charges: usize) -> Result<(), BucketError> {
+    if peptides != charges {
+        return Err(BucketError::Charges { peptides, charges });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -126,7 +140,7 @@ mod tests {
     fn bucket_fragment_mz_matches_scalar() {
         // one peptide "SAMPLER" (len 7), charge 2, no mods
         let ba = bucket_arrays(&[Peptide::new("SAMPLER".into(), vec![])], &[2], 7).unwrap();
-        let (mz, pmz) = bucket_fragment_mz(&ba.residue_mass, &ba.charge);
+        let (mz, pmz) = bucket_fragment_mz(&ba.residue_mass, &ba.charge).unwrap();
         let rm = crate::chem::residue_masses(b"SAMPLER").unwrap();
         // column 0 is (b,1); position 0 -> b1
         let b1 = crate::chem::fragment_mz(&rm, "b", 1, 1).unwrap();
@@ -169,7 +183,7 @@ mod tests {
             7,
         )
         .unwrap();
-        let (mz, pmz) = bucket_fragment_mz(&ba.residue_mass, &ba.charge);
+        let (mz, pmz) = bucket_fragment_mz(&ba.residue_mass, &ba.charge).unwrap();
         let rm1 = crate::chem::residue_masses(b"GAMPLEK").unwrap();
         let y1 = crate::chem::fragment_mz(&rm1, "y", 1, 1).unwrap();
         assert!((mz[[1, 5, 1]] - y1).abs() < 1e-9);

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use ndarray::{s, Array1, Array2, Array3, ArrayBase, ArrayView1, Data, Ix1, Ix2};
 
-use crate::artifact::{Artifact, LimitError, TensorError};
+use crate::artifact::{check_context, Artifact, LimitError, TensorError};
 use crate::peptide::{Peptide, PeptideError};
 use crate::proforma::ProformaError;
 use crate::tokenize::{self, CTERM_IDX, FRAG_OFFSET, NTERM_IDX};
@@ -438,10 +438,11 @@ impl<'a> Predictor<'a> {
     /// heads through exactly the projection a factor-derived context uses or the fit would be
     /// optimizing against a different model than inference runs.
     pub fn context_shift(&self, context: ArrayView1<'_, f32>) -> Result<Array1<f32>, TensorError> {
-        self.art.check_context(context.len())?;
+        let weight = self.art.get2("model.ms_to_frag.weight")?;
+        check_context(context.len(), weight.ncols())?;
         Ok(linear1(
             &context.to_owned(),
-            &self.art.get2("model.ms_to_frag.weight")?,
+            &weight,
             &self.art.get1("model.ms_to_frag.bias")?,
         ))
     }

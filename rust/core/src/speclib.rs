@@ -264,7 +264,7 @@ pub fn fragment_cell(kind: char, ordinal: usize, charge: u8, length: usize) -> O
     } else {
         length - 1 - ordinal
     };
-    Some((site as u16, ion))
+    Some((u16::try_from(site).ok()?, ion))
 }
 
 /// Resolve one mass shift against the declared aliases.

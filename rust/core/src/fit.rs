@@ -227,7 +227,7 @@ fn median_spectral_angle(
     if angles.is_empty() {
         return Err(FitError::NoFragments);
     }
-    angles.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    angles.sort_by(|a, b| a.total_cmp(b));
     Ok(angles[angles.len() / 2])
 }
 

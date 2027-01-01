@@ -365,9 +365,10 @@ impl Artifact {
             self.check_linear(&format!("{head}.0"), d, inputs)?;
             self.check_linear(&format!("{head}.2"), outputs, d)?;
         }
-        if context != 0 {
-            self.check_linear("model.ms_to_frag", d, context)?;
-            self.check_linear("model.chrom_to_rt", d, context)?;
+        for projection in ["model.ms_to_frag", "model.chrom_to_rt"] {
+            if context != 0 || self.has(&format!("{projection}.weight")) {
+                self.check_linear(projection, d, context)?;
+            }
         }
         if let Some(vocab) = vocab {
             for (table, names) in [
@@ -383,12 +384,12 @@ impl Artifact {
         if self.has(SETUP_TABLE) || self.meta.ms_context_index.is_some() {
             self.check_table(SETUP_TABLE, context, self.meta.ms_context_index.as_ref())?;
         }
-        if self.has("runbook.emb.weight") {
-            for (table, width) in [
-                ("runbook.emb.weight", context),
-                ("runbook.log_scale.weight", 1),
-                ("runbook.shift.weight", 1),
-            ] {
+        for (table, width) in [
+            ("runbook.emb.weight", context),
+            ("runbook.log_scale.weight", 1),
+            ("runbook.shift.weight", 1),
+        ] {
+            if self.meta.has_runbook || self.has(table) {
                 self.check_table(table, width, self.meta.dataset_index.as_ref())?;
             }
         }
@@ -458,7 +459,11 @@ impl Artifact {
     /// artifact holding two rows under one name. A new name appends, so a row already fitted
     /// keeps both its index and its weights.
     pub fn set_ms_context(&mut self, name: &str, context: &[f32]) -> Result<i64, TensorError> {
-        self.check_context(context.len())?;
+        let width = match self.tensors.get(SETUP_TABLE) {
+            Some((shape, _)) => shape[1],
+            None => self.meta.config.context_dim,
+        };
+        check_context(context.len(), width)?;
         let mut index = self.meta.ms_context_index.clone().unwrap_or_default();
         // Row 0 is the unnamed setup and must stay zero: it is what an unnamed source gets, and
         // the Python encoder pins it with `padding_idx=0`.
@@ -480,15 +485,6 @@ impl Artifact {
             serde_json::to_value(&index).expect("a map of names to integers is JSON");
         self.meta.ms_context_index = Some(index);
         Ok(row as i64)
-    }
-
-    /// Whether the model takes an acquisition context of `width` values.
-    pub(crate) fn check_context(&self, width: usize) -> Result<(), TensorError> {
-        let expected = self.meta.config.context_dim;
-        if width != expected {
-            return Err(TensorError::ContextWidth { width, expected });
-        }
-        Ok(())
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -522,6 +518,14 @@ impl Artifact {
             source,
         })
     }
+}
+
+/// The values of an acquisition context come from a caller.
+pub(crate) fn check_context(width: usize, expected: usize) -> Result<(), TensorError> {
+    if width != expected {
+        return Err(TensorError::ContextWidth { width, expected });
+    }
+    Ok(())
 }
 
 /// One row per named acquisition setup.
