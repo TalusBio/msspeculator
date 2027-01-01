@@ -18,11 +18,13 @@ pub struct UnsupportedResidue {
     pub residue: char,
 }
 
-/// An ion type other than `b` or `y`.
+/// Why a peptide has no such fragment.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("unknown ion type {ion}")]
-pub struct UnknownIonType {
-    pub ion: String,
+pub enum FragmentError {
+    #[error("unknown ion type {ion}")]
+    UnknownIonType { ion: String },
+    #[error("fragment ordinal {ordinal} is out of range for length {length}")]
+    OrdinalOutOfRange { ordinal: usize, length: usize },
 }
 
 /// Monoisotopic residue mass (Da) for a standard amino acid, or `None` if unsupported.
@@ -138,13 +140,16 @@ pub fn fragment_mz(
     ion: &str,
     ordinal: usize,
     charge: i64,
-) -> Result<f64, UnknownIonType> {
+) -> Result<f64, FragmentError> {
     let n = rm.len();
+    if !(1..=n).contains(&ordinal) {
+        return Err(FragmentError::OrdinalOutOfRange { ordinal, length: n });
+    }
     let neutral = match ion {
         "b" => rm[..ordinal].iter().sum::<f64>(),
         "y" => rm[n - ordinal..].iter().sum::<f64>() + H2O,
         _ => {
-            return Err(UnknownIonType {
+            return Err(FragmentError::UnknownIonType {
                 ion: ion.to_string(),
             })
         }
@@ -154,7 +159,7 @@ pub fn fragment_mz(
 
 /// (n_fragment_positions, n_ion_types) for a peptide of the given length.
 pub fn ms2_target_shape(length: usize) -> (usize, usize) {
-    (length - 1, ION_TYPES.len())
+    (length.saturating_sub(1), ION_TYPES.len())
 }
 
 #[cfg(test)]

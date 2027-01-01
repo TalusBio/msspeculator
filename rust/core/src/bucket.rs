@@ -91,7 +91,8 @@ pub fn bucket_fragment_mz(
     let b = residue_mass.nrows();
     let l = residue_mass.ncols();
     let n_ion = ION_TYPES.len();
-    let mut mz = Array3::<f64>::zeros((b, l - 1, n_ion));
+    let sites = l.saturating_sub(1);
+    let mut mz = Array3::<f64>::zeros((b, sites, n_ion));
     let mut pmz = Array1::<f64>::zeros(b);
     for r in 0..b {
         // prefix sums
@@ -101,8 +102,8 @@ pub fn bucket_fragment_mz(
             acc += *m;
             *p = acc;
         }
-        let total = prefix[l - 1];
-        for i in 0..l - 1 {
+        let total = acc;
+        for i in 0..sites {
             let b_neutral = prefix[i];
             let y_neutral = total - prefix[i] + H2O;
             for (col, &(is_b, z)) in ION_TYPES.iter().enumerate() {

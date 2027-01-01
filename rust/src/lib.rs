@@ -348,6 +348,13 @@ fn bucket_fragment_mz<'py>(
 ) -> PyResult<FragmentMzResult<'py>> {
     let rm: Array2<f64> = residue_mass.as_array().to_owned();
     let ch: Array1<i64> = charge.as_array().to_owned();
+    if rm.nrows() != ch.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "residue masses of {} peptides with {} charges",
+            rm.nrows(),
+            ch.len()
+        )));
+    }
     let (mz, pmz) = bucket::bucket_fragment_mz(&rm, &ch);
     Ok((mz.into_pyarray_bound(py), pmz.into_pyarray_bound(py)))
 }
