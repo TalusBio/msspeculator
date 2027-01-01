@@ -326,7 +326,7 @@ fn run_fit_context(args: FitContextArgs) -> Result<(), CliError> {
     if let (Some(name), Some(out)) = (&args.save_as, &args.out) {
         let row = artifact.set_ms_context(name, &report.context)?;
         artifact.save(out)?;
-        saved = serde_json::json!({"setup": name, "row": row, "artifact": out});
+        saved = json!({"setup": name, "row": row, "artifact": out.display().to_string()});
     }
     println!(
         "{}",

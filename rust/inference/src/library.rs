@@ -273,8 +273,8 @@ pub struct SpectrumRow<'a> {
 /// sink writes, so the sink is moved into the writer thread. A sink that cannot cross that move
 /// would serialize the two halves of the job against each other.
 ///
-/// An error ends the build: the sink is not called again, not even to finish, and
-/// [`stream_library`] returns the error as [`StreamError::Sink`].
+/// An error ends the build, whether from the sink or not: the sink is not called again, not even
+/// to finish. [`stream_library`] returns the sink's own as [`StreamError::Sink`].
 pub trait LibrarySink: Send {
     /// [`Infallible`](std::convert::Infallible) for a sink that cannot fail.
     type Error: std::error::Error + Send + 'static;
@@ -366,12 +366,15 @@ fn precursor_charges(
 
 /// A decoy shares its target's charge list, which is only right while it shares its mass.
 ///
-/// The tolerance is for the rounding of the same sum in another order.
+/// The tolerance is for the rounding of the same sum in another order. It follows the largest
+/// partial sum, which mass deltas of opposite signs take far past the total.
 fn assert_same_mass(target: &Peptide, decoy: &Peptide) -> Result<(), PeptideError> {
-    let target_mass: f64 = target.residue_masses()?.iter().sum();
+    let masses = target.residue_masses()?;
+    let target_mass: f64 = masses.iter().sum();
+    let largest: f64 = masses.iter().map(|mass| mass.abs()).sum();
     let decoy_mass: f64 = decoy.residue_masses()?.iter().sum();
     assert!(
-        (target_mass - decoy_mass).abs() <= 1e-9 * target_mass.abs(),
+        (target_mass - decoy_mass).abs() <= 1e-9 * largest,
         "decoy {} ({decoy_mass}) does not weigh what its target {} ({target_mass}) does",
         decoy.modified_sequence(),
         target.modified_sequence()
@@ -681,8 +684,7 @@ fn spectrum_row<'a>(
             let mut order: Vec<usize> = (0..keep.len()).collect();
             order.sort_by(|a, b| {
                 prediction.fragments.rel[*b]
-                    .partial_cmp(&prediction.fragments.rel[*a])
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .total_cmp(&prediction.fragments.rel[*a])
                     // Ties broken by index so a regenerated shard keeps the same peaks.
                     .then(a.cmp(b))
             });
@@ -921,7 +923,7 @@ fn queue_entries<'a>(
 ///
 /// # Panics
 ///
-/// When the sink does, or a model whose tensors do not fit each other.
+/// When the sink does.
 pub fn stream_library<S: LibrarySink>(
     request: &LibraryRequest<'_>,
     sink: S,
@@ -1010,6 +1012,11 @@ pub fn write_library(
     request: &LibraryRequest<'_>,
     file: &LibraryFile<'_>,
 ) -> Result<LibraryStats, WriteError> {
+    if file.config_out == Some(file.out) {
+        return Err(WriteError::SamePath {
+            path: file.out.to_path_buf(),
+        });
+    }
     let (format, compressed) = output_spelling(file.out);
     if format == LibraryFormat::DiannTsv {
         match &request.source {
@@ -1210,15 +1217,14 @@ pub(crate) fn run_supply<'a, S: LibrarySink>(
     } = request.prediction;
     let mz_range = supply.mz_range;
     let mut stats = supply.stats.clone();
-    let (mut stats, left) = thread::scope(|scope| {
+    let (mut sink, mut stats, left) = thread::scope(|scope| {
         let writer = scope.spawn(move || {
             for batch in result_rx {
                 let batch: Result<Vec<Predicted<'_>>, PredictError> = batch;
                 let batch = batch.map_err(LibraryError::from)?;
                 write_predicted_batch(&mut sink, &mut stats, &batch, max_fragments, mz_range)?;
             }
-            sink.finish().map_err(StreamError::Sink)?;
-            Ok(stats)
+            Ok((sink, stats))
         });
         let workers: Vec<_> = (0..worker_count)
             .map(|_| {
@@ -1243,10 +1249,12 @@ pub(crate) fn run_supply<'a, S: LibrarySink>(
         for worker in workers {
             worker.join().unwrap_or_else(|panic| resume_unwind(panic));
         }
-        let written: Result<LibraryStats, StreamError<S::Error>> =
+        let written: Result<(S, LibraryStats), StreamError<S::Error>> =
             writer.join().unwrap_or_else(|panic| resume_unwind(panic));
-        Ok::<_, StreamError<S::Error>>((written?, left?))
+        let (sink, stats) = written?;
+        Ok::<_, StreamError<S::Error>>((sink, stats, left?))
     })?;
+    sink.finish().map_err(StreamError::Sink)?;
     if left.without_decoy > 0 {
         eprintln!(
             "warning: skipped {} generated decoys with no collision-free {} candidate; targets remain in the library",
@@ -1569,6 +1577,51 @@ pub(crate) mod tests {
             matches!(error, StreamError::Library(LibraryError::MaxCharge(_))),
             "{error}"
         );
+    }
+
+    /// The modification takes more carbon than a residue has, which only the labelled mass shows.
+    #[test]
+    fn a_build_that_fails_does_not_finish_its_sink() {
+        struct Unfinished;
+
+        impl LibrarySink for Unfinished {
+            type Error = std::convert::Infallible;
+
+            fn header(&mut self, _: &LibraryProvenance) -> Result<(), Self::Error> {
+                Ok(())
+            }
+
+            fn spectrum(&mut self, _: &SpectrumRow<'_>) -> Result<(), Self::Error> {
+                Ok(())
+            }
+
+            fn finish(&mut self) -> Result<(), Self::Error> {
+                panic!("a library that is not complete is not finished")
+            }
+        }
+
+        let scratch = Scratch::holding("lost-carbon.fasta", ">protein d\nPEPTIDELK\n");
+        let fixed = ["<13C>".to_string(), "K[Formula:C-50]".to_string()];
+        let mut request = fasta_request(scratch.path());
+        let (_, modifications, precursors) = request.fasta_mut();
+        modifications.fixed = &fixed;
+        // Makes the thread that feeds the workers weigh the peptide.
+        precursors.mz_range = Some(PrecursorMzRange::new(400.0, 1000.0).unwrap());
+        let error = stream_library(&request, Unfinished).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                StreamError::Library(LibraryError::Peptide(PeptideError::NegativeAtoms { .. }))
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn opposite_mass_deltas_far_above_a_peptide_do_not_fail_the_decoy_check() {
+        let target = Peptide::parse("GA[+1000000000000000000]C[-1000000000000000000]DK").unwrap();
+        let decoy = Peptide::parse("GDC[-1000000000000000000]A[+1000000000000000000]K").unwrap();
+        assert_same_mass(&target, &decoy).unwrap();
     }
 
     /// A disk that fills up on the last bytes.

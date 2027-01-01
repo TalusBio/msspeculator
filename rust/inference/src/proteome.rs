@@ -466,6 +466,8 @@ impl<'a> Builder<'a> {
                 .then_with(|| names[a.1 as usize].cmp(&names[b.1 as usize]))
         });
 
+        let end =
+            |memberships: &[u32]| u32::try_from(memberships.len()).map_err(|_| TooManyProteins);
         let mut peptides = Vec::new();
         for (span, protein) in self.found {
             let residues = proteome.slice(span);
@@ -479,17 +481,17 @@ impl<'a> Builder<'a> {
                 // peptide is listed once.
                 if memberships.last() != Some(&protein) {
                     memberships.push(protein);
-                    last.proteins.end = memberships.len() as u32;
+                    last.proteins.end = end(&memberships)?;
                 }
                 continue;
             }
-            let start = memberships.len() as u32;
+            let start = end(&memberships)?;
             memberships.push(protein);
             peptides.push(DigestedPeptide {
                 residues: span,
                 proteins: Span {
                     start,
-                    end: memberships.len() as u32,
+                    end: end(&memberships)?,
                 },
             });
         }

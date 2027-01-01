@@ -76,6 +76,8 @@ pub enum WriteError {
     PeptidesNeedMzSpecLib,
     #[error(transparent)]
     Unrepresentable(#[from] UnrepresentableValue),
+    #[error("the library and its settings cannot both be written to {}", path.display())]
+    SamePath { path: PathBuf },
     #[error("creating library {}", path.display())]
     Create {
         path: PathBuf,
