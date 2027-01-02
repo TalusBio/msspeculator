@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::panic::resume_unwind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -988,11 +988,13 @@ impl<W: Write + Send> LibrarySink for FileSink<W> {
 
 /// Generate a library and write it to `file.out`, picking the format from the path.
 ///
+/// Written to `<out>.part` and renamed when complete, so a build that stops leaves `file.out` as it
+/// was. The next build overwrites the `.part`.
+///
 /// # Errors
 ///
-/// A build that fails before `file.out` is created leaves the old library as it is. One that fails
-/// later leaves a partial library, beside the sidecar of the old one. [`WriteError::Sidecar`]
-/// leaves a complete library, and the sidecar missing, partial or still the old one.
+/// [`WriteError::Sidecar`] leaves a complete library, and the sidecar missing, partial or still the
+/// old one. Any other error leaves both as they were.
 pub fn write_library(
     request: &LibraryRequest<'_>,
     file: &LibraryFile<'_>,
@@ -1022,25 +1024,22 @@ pub fn write_library(
             }
         }
     }
-    let out_path = file.out.to_path_buf();
-    let before_writing = file.before_writing;
-    // Passed as a thunk rather than a ready-made sink: creating the file truncates it, and every
-    // check in `run_library` happens before this runs. A typo in a regeneration command must not
-    // destroy the library it was meant to replace.
-    let make_sink = move |provenance: &LibraryProvenance| {
-        // Asked before the file is created, because `File::create` truncates and a provenance
-        // this format cannot carry is a run that fails either way. The sink asks again; this is
-        // the copy that runs while the old library still exists.
+    let mut part = file.out.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let (out_path, before_writing) = (file.out, file.before_writing);
+    // Passed as a thunk rather than a ready-made sink: every check in `run_library` happens before
+    // anything is written.
+    let make_sink = |provenance: &LibraryProvenance| {
+        // The sink asks again; this is the copy that runs before anything is written.
         if format == LibraryFormat::MzSpecLib {
             check_representable(provenance)?;
         }
-        // Last look at the old file. Anything the caller wants to say about what it is replacing
-        // has to be said here, one statement before it stops existing.
         if let Some(report) = before_writing {
             report(provenance);
         }
-        let file = File::create(&out_path).map_err(|source| WriteError::Create {
-            path: out_path.clone(),
+        let file = File::create(&part).map_err(|source| WriteError::Create {
+            path: part.clone(),
             source,
         })?;
         // A `.gz` suffix compresses in the writer thread rather than in a second pass, so the
@@ -1054,7 +1053,7 @@ pub fn write_library(
         });
         Ok(match format {
             LibraryFormat::DiannTsv => FileSink::Diann(DiannSink { writer }),
-            LibraryFormat::MzSpecLib => FileSink::MzSpecLib(MzSpecLibSink::new(writer, &out_path)),
+            LibraryFormat::MzSpecLib => FileSink::MzSpecLib(MzSpecLibSink::new(writer, out_path)),
         })
     };
     let output = Output {
@@ -1065,6 +1064,11 @@ pub fn write_library(
         timing: None,
     };
     let (stats, provenance) = run_library(request, Some(output), make_sink)?;
+    std::fs::rename(&part, file.out).map_err(|source| WriteError::Rename {
+        part,
+        path: file.out.to_path_buf(),
+        source,
+    })?;
     if let Some(path) = file.config_out {
         write_sidecar(path, &provenance, &stats).map_err(|source| WriteError::Sidecar {
             path: path.to_path_buf(),
@@ -1735,6 +1739,21 @@ pub(crate) mod tests {
             panic!("the peptide was not refused")
         };
         assert!(matches!(source, LimitError::Length { residues: 81, .. }));
+    }
+
+    /// The modification takes more carbon than a residue has, which only predicting it shows.
+    #[test]
+    fn a_build_that_fails_midway_leaves_the_existing_output_alone() {
+        let fasta = Scratch::holding("lost-carbon.fasta", ">protein d\nPEPTIDELK\n");
+        let fixed = ["<13C>".to_string(), "K[Formula:C-50]".to_string()];
+        let mut request = fasta_request(fasta.path());
+        request.fasta_mut().1.fixed = &fixed;
+        let out = Scratch::holding("precious.mzspeclib.txt", "EXISTING LIBRARY\n");
+        let part = Scratch::at(format!("{}.part", out.path().display()).into());
+        write_library(&request, &file(out.path())).unwrap_err();
+        assert!(part.path().exists());
+        let kept = std::fs::read_to_string(out.path()).unwrap();
+        assert_eq!(kept, "EXISTING LIBRARY\n");
     }
 
     /// Unlike a reversal, a shuffle can give two peptides one decoy. `GAAMK` and `GAMAK` leave a
