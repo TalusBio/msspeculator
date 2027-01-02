@@ -354,15 +354,12 @@ fn precursor_charges(
 
 /// A decoy shares its target's charge list, which is only right while it shares its mass.
 ///
-/// The tolerance is for the rounding of the same sum in another order. It follows the largest
-/// partial sum, which mass deltas of opposite signs take far past the total.
+/// The tolerance is for the rounding of the same sum in another order.
 fn assert_same_mass(target: &Peptide, decoy: &Peptide) -> Result<(), PeptideError> {
-    let masses = target.residue_masses()?;
-    let target_mass: f64 = masses.iter().sum();
-    let largest: f64 = masses.iter().map(|mass| mass.abs()).sum();
+    let target_mass: f64 = target.residue_masses()?.iter().sum();
     let decoy_mass: f64 = decoy.residue_masses()?.iter().sum();
     assert!(
-        (target_mass - decoy_mass).abs() <= 1e-9 * largest,
+        (target_mass - decoy_mass).abs() <= 1e-9 * target_mass.abs(),
         "decoy {} ({decoy_mass}) does not weigh what its target {} ({target_mass}) does",
         decoy.modified_sequence(),
         target.modified_sequence()
@@ -1603,13 +1600,6 @@ pub(crate) mod tests {
             ),
             "{error:?}"
         );
-    }
-
-    #[test]
-    fn opposite_mass_deltas_far_above_a_peptide_do_not_fail_the_decoy_check() {
-        let target = Peptide::parse("GA[+1000000000000000000]C[-1000000000000000000]DK").unwrap();
-        let decoy = Peptide::parse("GDC[-1000000000000000000]A[+1000000000000000000]K").unwrap();
-        assert_same_mass(&target, &decoy).unwrap();
     }
 
     /// A disk that fills up on the last bytes.

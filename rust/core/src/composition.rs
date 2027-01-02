@@ -39,7 +39,7 @@ pub enum CompositionError {
     )]
     OutsideBasis { nuclide: String },
     #[error("element count {count} for {element:?} exceeds i8")]
-    CountTooLarge { element: &'static str, count: i64 },
+    CountTooLarge { element: &'static str, count: i32 },
 }
 
 /// Fold an isotope symbol onto its parent element. UNIMOD writes isotopes as
@@ -125,8 +125,7 @@ impl AtomicComposition {
     /// Errors on any element outside the basis. Zero-filling instead would understate the
     /// modification in a model input. A silent wrong answer is worse than no answer.
     pub fn element_comp(&self) -> Result<[i8; N_ELEMENTS], CompositionError> {
-        // Each count is 32 bits; their sum may not be.
-        let mut out = [0i64; N_ELEMENTS];
+        let mut out = [0i32; N_ELEMENTS];
         for (sym, n) in &self.counts {
             let parent = parent_element(sym);
             let idx = ELEMENTS.iter().position(|e| *e == parent).ok_or_else(|| {
@@ -134,7 +133,7 @@ impl AtomicComposition {
                     nuclide: sym.clone(),
                 }
             })?;
-            out[idx] += i64::from(*n);
+            out[idx] += n;
         }
         let mut packed = [0i8; N_ELEMENTS];
         for (i, v) in out.iter().enumerate() {
