@@ -91,6 +91,8 @@ pub enum SpeclibError {
     Charge { row: u64, source: ParseIntError },
     #[error("row {row} has an unreadable retention time")]
     Retention { row: u64, source: ParseFloatError },
+    #[error("row {row} has a fragment intensity of {intensity}; it must be a finite number")]
+    Intensity { row: u64, intensity: f32 },
     #[error(transparent)]
     Peptide(#[from] LibraryPeptideError),
 }
@@ -488,6 +490,9 @@ pub fn read_speclib_str(
         let ordinal: usize = field(ordinal_at)?.trim().parse().unwrap_or(0);
         let fragment_charge: u8 = field(fragment_charge_at)?.trim().parse().unwrap_or(0);
         let intensity: f32 = field(intensity_at)?.trim().parse().unwrap_or(0.0);
+        if !intensity.is_finite() {
+            return Err(SpeclibError::Intensity { row, intensity });
+        }
         match fragment_cell(kind, ordinal, fragment_charge, length).filter(|_| lossless) {
             Some((site, ion)) => entry.fragments.push(Fragment {
                 site,
@@ -596,6 +601,20 @@ _PEPT[+79.96633]IDEK_\tPEPTIDEK\t540.1\t2\t0.40\t0.9\tP1\t0\t120.0\t0.7\tb\t3\t1
             modified.peptide.mods[0],
             (Site::Residue(3), ModSpec::Unimod { accession: 21, .. })
         ));
+    }
+
+    #[test]
+    fn a_fragment_intensity_that_is_not_finite_is_refused() {
+        for spelled in ["NaN", "nan", "inf"] {
+            let library = SPECTRONAUT.replace("200.0\t1.0\ty", &format!("200.0\t{spelled}\ty"));
+            assert!(
+                matches!(
+                    read_speclib_str(&library, &spec(vec![])),
+                    Err(SpeclibError::Intensity { row: 2, .. })
+                ),
+                "{spelled}"
+            );
+        }
     }
 
     #[test]
