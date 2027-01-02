@@ -12,10 +12,8 @@
 //! only ever establish that the two are affine-related; never that ours is what it claims.
 //! Predicting the anchors answers that directly.
 
-use anyhow::Result;
-
 use crate::artifact::Artifact;
-use crate::model::Predictor;
+use crate::model::{PredictError, Predictor};
 use crate::peptide::Peptide;
 
 /// `(sequence, index value it defines)`.
@@ -45,20 +43,30 @@ impl AnchorCheck {
     }
 }
 
+/// Why the retention scale of an artifact cannot be measured.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum LandmarkError {
+    #[error("anchor {sequence} predicted a non-finite retention index")]
+    NonFinite { sequence: &'static str },
+    #[error(transparent)]
+    Predict(#[from] PredictError),
+}
+
 /// Predict the anchors with no acquisition context and report how far off they land.
 ///
 /// Context-free because the index is what the model reports before any chromatography row is
 /// applied; through a named dataset this would measure that dataset's gradient instead.
-pub fn check_retention_scale(art: &Artifact) -> Result<AnchorCheck> {
+pub fn check_retention_scale(art: &Artifact) -> Result<AnchorCheck, LandmarkError> {
     let predictor = Predictor::new(art);
     let mut anchors = Vec::with_capacity(ANCHORS.len());
     let mut max_abs_error = 0.0f64;
     for (sequence, expected) in ANCHORS {
         let peptide = Peptide::new(sequence.to_string(), Vec::new());
         let encoded = predictor.encode(&peptide)?;
-        let predicted = f64::from(predictor.predict_rt(&encoded, None, None)?);
+        let predicted = predictor.predict_rt(&encoded, None, None);
+        let predicted = f64::from(predicted.map_err(PredictError::from)?);
         if !predicted.is_finite() {
-            anyhow::bail!("anchor {sequence} predicted a non-finite retention index");
+            return Err(LandmarkError::NonFinite { sequence });
         }
         max_abs_error = max_abs_error.max((predicted - expected).abs());
         anchors.push((sequence, expected, predicted));

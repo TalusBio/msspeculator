@@ -9,14 +9,51 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use std::path::Path;
-
-use anyhow::{bail, Context, Result};
+use std::path::{Path, PathBuf};
 
 use crate::progress::{Phase, Reporter};
 use crate::request::Digestion;
 
 const VALID_AA: &str = "GASPVTCLINDQKEMHFRYW";
+
+/// Why a FASTA has no digest.
+#[derive(Debug, thiserror::Error)]
+pub enum FastaError {
+    #[error("opening FASTA {}", path.display())]
+    Open {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("reading {}:{line}", path.display())]
+    Read {
+        path: PathBuf,
+        line: usize,
+        source: std::io::Error,
+    },
+    #[error("{}:{line} has an empty FASTA header", path.display())]
+    EmptyHeader { path: PathBuf, line: usize },
+    #[error("{}:{line} has sequence before the first FASTA header", path.display())]
+    SequenceBeforeHeader { path: PathBuf, line: usize },
+    #[error("FASTA {} contains no records", path.display())]
+    NoRecords { path: PathBuf },
+    #[error("FASTA digest produced no peptides")]
+    NoPeptides,
+    #[error(
+        "FASTA holds more than {} residues, which is more than this digest can address",
+        u32::MAX
+    )]
+    TooManyResidues,
+    #[error(transparent)]
+    TooManyProteins(#[from] TooManyProteins),
+}
+
+/// More proteins, or memberships of peptides in them, than fit the table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the input lists more than {} proteins, which is more than one library can address",
+    u32::MAX
+)]
+pub struct TooManyProteins;
 
 /// Prefixed onto every protein of a decoy spectrum, which is the convention every search engine
 /// reads. Never stored: it is applied when a [`FastaId`] is written.
@@ -191,20 +228,20 @@ pub(crate) struct ProteinIndex {
 }
 
 impl ProteinIndex {
-    fn index(&mut self, name: &str) -> Result<u32> {
+    fn index(&mut self, name: &str) -> Result<u32, TooManyProteins> {
         if let Some(&protein) = self.by_name.get(name) {
             return Ok(protein);
         }
-        let protein = u32::try_from(self.table.names.len()).map_err(|_| too_many_proteins())?;
+        let protein = u32::try_from(self.table.names.len()).map_err(|_| TooManyProteins)?;
         self.by_name.insert(name.to_string(), protein);
         self.table.names.push(name.to_string());
         Ok(protein)
     }
 
     /// Add one peptide's list of names.
-    pub(crate) fn list(&mut self, names: &dyn ProteinNames) -> Result<Span> {
+    pub(crate) fn list(&mut self, names: &dyn ProteinNames) -> Result<Span, TooManyProteins> {
         let position = |table: &ProteinTable| {
-            u32::try_from(table.memberships.len()).map_err(|_| too_many_proteins())
+            u32::try_from(table.memberships.len()).map_err(|_| TooManyProteins)
         };
         let start = position(&self.table)?;
         let mut added = Ok(());
@@ -251,8 +288,15 @@ impl Digest {
     /// record's residues go straight into the blob, and the peptides it yields are recorded as
     /// spans before the next record is read. Grouping the spans by sequence happens once at the
     /// end, on a table that holds no strings at all.
-    pub(crate) fn read(path: &Path, rules: &Digestion, reporter: &Reporter<'_>) -> Result<Self> {
-        let file = File::open(path).with_context(|| format!("opening FASTA {}", path.display()))?;
+    pub(crate) fn read(
+        path: &Path,
+        rules: &Digestion,
+        reporter: &Reporter<'_>,
+    ) -> Result<Self, FastaError> {
+        let file = File::open(path).map_err(|source| FastaError::Open {
+            path: path.to_path_buf(),
+            source,
+        })?;
         // The progress denominator, read once. A file whose length will not come back still
         // digests; it reports against zero, which `Progress::fraction` answers as 0.0.
         let total = file.metadata().map(|meta| meta.len()).unwrap_or(0);
@@ -274,7 +318,11 @@ impl Digest {
             line.clear();
             let read = reader
                 .read_line(&mut line)
-                .with_context(|| format!("reading {}:{}", path.display(), line_no + 1))?;
+                .map_err(|source| FastaError::Read {
+                    path: path.to_path_buf(),
+                    line: line_no + 1,
+                    source,
+                })?;
             if read == 0 {
                 break;
             }
@@ -288,7 +336,10 @@ impl Digest {
                 let accession = header
                     .split_whitespace()
                     .next()
-                    .context("empty FASTA header")?
+                    .ok_or_else(|| FastaError::EmptyHeader {
+                        path: path.to_path_buf(),
+                        line: line_no,
+                    })?
                     .to_string();
                 if let Some(previous) = id.replace(accession) {
                     builder.protein(&previous, &seq)?;
@@ -297,11 +348,10 @@ impl Digest {
                 }
             } else {
                 if id.is_none() {
-                    bail!(
-                        "{}:{} has sequence before the first FASTA header",
-                        path.display(),
-                        line_no
-                    );
+                    return Err(FastaError::SequenceBeforeHeader {
+                        path: path.to_path_buf(),
+                        line: line_no,
+                    });
                 }
                 seq.push_str(&trimmed.to_ascii_uppercase());
             }
@@ -374,10 +424,12 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn protein(&mut self, accession: &str, sequence: &str) -> Result<()> {
-        let start = u32::try_from(self.proteome.residues.len()).map_err(|_| too_many_residues())?;
+    fn protein(&mut self, accession: &str, sequence: &str) -> Result<(), FastaError> {
+        let start =
+            u32::try_from(self.proteome.residues.len()).map_err(|_| FastaError::TooManyResidues)?;
         self.proteome.residues.push_str(sequence);
-        let end = u32::try_from(self.proteome.residues.len()).map_err(|_| too_many_residues())?;
+        let end =
+            u32::try_from(self.proteome.residues.len()).map_err(|_| FastaError::TooManyResidues)?;
         let protein = self.proteins.index(accession)?;
         self.records += 1;
         for peptide in tryptic_spans(
@@ -392,9 +444,11 @@ impl<'a> Builder<'a> {
 
     /// Group the found peptides by their residues, which is what discovers that one peptide came
     /// from several proteins.
-    fn finish(mut self, path: &Path) -> Result<Digest> {
+    fn finish(mut self, path: &Path) -> Result<Digest, FastaError> {
         if self.records == 0 {
-            bail!("FASTA {} contains no records", path.display());
+            return Err(FastaError::NoRecords {
+                path: path.to_path_buf(),
+            });
         }
         let proteome = self.proteome;
         let records = self.records;
@@ -412,6 +466,8 @@ impl<'a> Builder<'a> {
                 .then_with(|| names[a.1 as usize].cmp(&names[b.1 as usize]))
         });
 
+        let end =
+            |memberships: &[u32]| u32::try_from(memberships.len()).map_err(|_| TooManyProteins);
         let mut peptides = Vec::new();
         for (span, protein) in self.found {
             let residues = proteome.slice(span);
@@ -425,17 +481,17 @@ impl<'a> Builder<'a> {
                 // peptide is listed once.
                 if memberships.last() != Some(&protein) {
                     memberships.push(protein);
-                    last.proteins.end = memberships.len() as u32;
+                    last.proteins.end = end(&memberships)?;
                 }
                 continue;
             }
-            let start = memberships.len() as u32;
+            let start = end(&memberships)?;
             memberships.push(protein);
             peptides.push(DigestedPeptide {
                 residues: span,
                 proteins: Span {
                     start,
-                    end: memberships.len() as u32,
+                    end: end(&memberships)?,
                 },
             });
         }
@@ -446,20 +502,6 @@ impl<'a> Builder<'a> {
             proteins: ProteinTable { names, memberships },
         })
     }
-}
-
-fn too_many_residues() -> anyhow::Error {
-    anyhow::anyhow!(
-        "FASTA holds more than {} residues, which is more than this digest can address",
-        u32::MAX
-    )
-}
-
-fn too_many_proteins() -> anyhow::Error {
-    anyhow::anyhow!(
-        "the input lists more than {} proteins, which is more than one library can address",
-        u32::MAX
-    )
 }
 
 /// Tryptic peptides of one protein, as spans offset by where that protein sits in the blob.
@@ -516,7 +558,7 @@ mod tests {
 
     /// `unwrap_err` would need `Digest: Debug`, and a `Debug` that prints a whole proteome is a
     /// worse failure message than none.
-    fn read_err(path: &Path) -> anyhow::Error {
+    fn read_err(path: &Path) -> FastaError {
         match Digest::read(path, &rules(0, 5, 30), &Reporter::new(None)) {
             Err(error) => error,
             Ok(digest) => panic!("expected a refusal, got {} peptides", digest.len()),
@@ -619,13 +661,16 @@ mod tests {
     fn a_fasta_with_no_records_is_refused() {
         let scratch = Scratch::holding("empty.fasta", "\n\n");
         let error = read_err(scratch.path());
-        assert!(error.to_string().contains("no records"), "{error}");
+        assert!(matches!(error, FastaError::NoRecords { .. }), "{error}");
     }
 
     #[test]
     fn residues_before_a_header_are_refused_with_the_line() {
         let scratch = Scratch::holding("headerless.fasta", "PEPTIDEK\n>p d\nSAMPLER\n");
         let error = read_err(scratch.path());
-        assert!(error.to_string().contains(":1"), "{error}");
+        assert!(
+            matches!(error, FastaError::SequenceBeforeHeader { line: 1, .. }),
+            "{error}"
+        );
     }
 }

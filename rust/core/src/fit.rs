@@ -18,13 +18,25 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{anyhow, Result};
 use ndarray::{Array1, Array2, Array3};
 
 use crate::artifact::Artifact;
-use crate::model::{BatchPrecursor, EncodedPeptideBatch, Predictor};
+use crate::model::{BatchPrecursor, EncodedPeptideBatch, PredictError, Predictor};
 use crate::speclib::LibraryPrecursor;
 use crate::split::{assign_split, Split, SplitConfig};
+
+/// Why a library does not yield an acquisition context.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum FitError {
+    #[error("this artifact has context_dim 0, so it has no acquisition context to fit")]
+    NoContext,
+    #[error("library splits to {train} train and {val} val precursors; too few to fit and report")]
+    TooFewPrecursors { train: usize, val: usize },
+    #[error("the train or the val split has no precursor of two residues or more")]
+    NoFragments,
+    #[error(transparent)]
+    Predict(#[from] PredictError),
+}
 
 /// How hard to fit. The defaults are what the Python reference converged with.
 #[derive(Debug, Clone)]
@@ -106,7 +118,7 @@ fn groups_for(
     precursors: &[LibraryPrecursor],
     wanted: &[usize],
     batch_size: usize,
-) -> Result<Vec<Group>> {
+) -> Result<Vec<Group>, PredictError> {
     // Grouped by (length, charge): the batch encoder needs one shared length, and one charge per
     // group keeps the charge heads from computing charges no precursor in it asked for.
     let mut buckets: BTreeMap<(usize, i64), Vec<usize>> = BTreeMap::new();
@@ -161,7 +173,7 @@ fn predict_group(
     predictor: &Predictor<'_>,
     group: &Group,
     shift: &Array1<f32>,
-) -> Result<Vec<(Array2<f32>, f32)>> {
+) -> Result<Vec<(Array2<f32>, f32)>, PredictError> {
     let members = group.observed.len_of(ndarray::Axis(0));
     assert_eq!(group.precursors.len(), members);
     let outputs =
@@ -171,8 +183,14 @@ fn predict_group(
 }
 
 /// Mean `1 - cosine` over a set of groups, with `context` applied.
-fn objective(predictor: &Predictor<'_>, groups: &[Group], context: &Array1<f32>) -> Result<f32> {
-    let shift = predictor.context_shift(context.view())?;
+fn objective(
+    predictor: &Predictor<'_>,
+    groups: &[Group],
+    context: &Array1<f32>,
+) -> Result<f32, FitError> {
+    let shift = predictor
+        .context_shift(context.view())
+        .map_err(PredictError::from)?;
     let mut total = 0.0f64;
     let mut count = 0usize;
     for group in groups {
@@ -184,7 +202,7 @@ fn objective(predictor: &Predictor<'_>, groups: &[Group], context: &Array1<f32>)
         }
     }
     if count == 0 {
-        return Err(anyhow!("no precursors to fit against"));
+        return Err(FitError::NoFragments);
     }
     Ok((total / count as f64) as f32)
 }
@@ -194,8 +212,10 @@ fn median_spectral_angle(
     predictor: &Predictor<'_>,
     groups: &[Group],
     context: &Array1<f32>,
-) -> Result<f32> {
-    let shift = predictor.context_shift(context.view())?;
+) -> Result<f32, FitError> {
+    let shift = predictor
+        .context_shift(context.view())
+        .map_err(PredictError::from)?;
     let mut angles: Vec<f32> = Vec::new();
     for group in groups {
         let outputs = predict_group(predictor, group, &shift)?;
@@ -205,9 +225,9 @@ fn median_spectral_angle(
         }
     }
     if angles.is_empty() {
-        return Err(anyhow!("no precursors to score"));
+        return Err(FitError::NoFragments);
     }
-    angles.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    angles.sort_by(|a, b| a.total_cmp(b));
     Ok(angles[angles.len() / 2])
 }
 
@@ -250,7 +270,7 @@ fn finite_difference(
     groups: &[Group],
     context: &Array1<f32>,
     probe: f32,
-) -> Result<Array1<f32>> {
+) -> Result<Array1<f32>, FitError> {
     let mut gradient = Array1::zeros(context.len());
     for i in 0..context.len() {
         let mut plus = context.clone();
@@ -269,13 +289,11 @@ pub fn fit_ms_context(
     art: &Artifact,
     precursors: &[LibraryPrecursor],
     config: &FitConfig,
-) -> Result<FitReport> {
+) -> Result<FitReport, FitError> {
     let predictor = Predictor::new(art);
     let context_dim = art.meta.config.context_dim;
     if context_dim == 0 {
-        return Err(anyhow!(
-            "this artifact has context_dim 0, so it has no acquisition context to fit"
-        ));
+        return Err(FitError::NoContext);
     }
 
     let mut train = Vec::new();
@@ -291,11 +309,10 @@ pub fn fit_ms_context(
         }
     }
     if train.is_empty() || val.is_empty() {
-        return Err(anyhow!(
-            "library splits to {} train and {} val precursors; too few to fit and report",
-            train.len(),
-            val.len()
-        ));
+        return Err(FitError::TooFewPrecursors {
+            train: train.len(),
+            val: val.len(),
+        });
     }
 
     let train_groups = groups_for(&predictor, precursors, &train, config.batch_size)?;

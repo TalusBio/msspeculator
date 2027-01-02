@@ -4,18 +4,101 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::num::ParseIntError;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{bail, Context, Result};
+use msspeculator_core::artifact::UnsupportedPrecursor;
 use msspeculator_core::builtin::digest_bytes;
-use msspeculator_core::peptide::Peptide;
+use msspeculator_core::peptide::{Peptide, PeptideError};
+use msspeculator_core::proforma::ProformaError;
 
+use crate::error::{LibraryError, StreamError};
 use crate::library::{load_model, run_supply, Entry, LibrarySink, LibraryStats, Role, Supply};
 use crate::progress::{Phase, Reporter};
-use crate::proteome::{ProteinIndex, Span};
+use crate::proteome::{ProteinIndex, Span, TooManyProteins};
 use crate::provenance::{LibraryProvenance, Output};
 use crate::request::{DecoyGroup, LibraryRequest, PeptideEntry};
+
+/// Why a list of peptides cannot be predicted.
+#[derive(Debug, thiserror::Error)]
+pub enum PeptideListError {
+    #[error("opening peptides {}", path.display())]
+    Open {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("peptide TSV is empty")]
+    EmptyTable,
+    #[error("peptide TSV needs {column} column")]
+    MissingColumn { column: &'static str },
+    #[error("peptide TSV line {line}")]
+    Line {
+        line: usize,
+        source: PeptideRowError,
+    },
+    /// Counted from 1, like the decoy groups in the library.
+    #[error("peptide group {group}")]
+    Group {
+        group: usize,
+        source: PeptideRowError,
+    },
+    #[error("no peptides to predict")]
+    NoPeptides,
+    #[error("no numeric decoy_group IDs remain for ungrouped targets")]
+    NoGroupIdsLeft,
+    #[error("duplicate charged peptide in input: {peptide}/{charge}")]
+    Duplicate { peptide: String, charge: i64 },
+    #[error("decoy_group {group} mixes charge states")]
+    MixedCharges { group: usize },
+    #[error(
+        "decoy_group {group} needs one target and at most one decoy; got {targets} targets and \
+         {decoys} decoys"
+    )]
+    GroupMembers {
+        group: usize,
+        targets: usize,
+        decoys: usize,
+    },
+    #[error(transparent)]
+    TooManyProteins(#[from] TooManyProteins),
+    #[error(transparent)]
+    Unsupported(#[from] UnsupportedPrecursor),
+}
+
+/// What is wrong with one listed peptide.
+#[derive(Debug, thiserror::Error)]
+pub enum PeptideRowError {
+    #[error(transparent)]
+    Read(#[from] std::io::Error),
+    #[error("expected {expected} columns, got {found}")]
+    Columns { expected: usize, found: usize },
+    #[error("proforma must include charge, e.g. PEPTIDEK/2")]
+    NoCharge,
+    #[error("invalid charge in {notation:?}")]
+    Charge {
+        notation: String,
+        source: ParseIntError,
+    },
+    #[error(transparent)]
+    Proforma(#[from] ProformaError),
+    #[error("empty protein name; protein_ids lists names separated by semicolons")]
+    EmptyProtein,
+    #[error("invalid decoy {value:?}; use true or false")]
+    Decoy { value: String },
+    #[error("a supplied decoy needs decoy_group")]
+    DecoyWithoutGroup,
+    #[error("decoy_group {value:?} must be an integer")]
+    GroupId {
+        value: String,
+        source: ParseIntError,
+    },
+    #[error("unsupported peptide {peptide}")]
+    Unsupported {
+        peptide: String,
+        source: PeptideError,
+    },
+}
 
 /// A source that lists its peptides, as opposed to a FASTA to digest.
 pub(crate) enum List<'a> {
@@ -32,11 +115,14 @@ struct Row<'a> {
 }
 
 /// What has no mass has no prediction.
-fn check_mass(peptide: &Peptide) -> Result<()> {
-    peptide
-        .residue_masses()
-        .with_context(|| format!("unsupported peptide {}", peptide.modified_sequence()))?;
-    Ok(())
+fn check_mass(peptide: &Peptide) -> Result<(), PeptideRowError> {
+    match peptide.residue_masses() {
+        Ok(_) => Ok(()),
+        Err(source) => Err(PeptideRowError::Unsupported {
+            peptide: peptide.modified_sequence(),
+            source,
+        }),
+    }
 }
 
 /// Every supplied entry with its group's number and charge, and whether it is a decoy.
@@ -49,17 +135,21 @@ fn entries<'a>(
     })
 }
 
-fn group_rows<'a>(groups: &'a [DecoyGroup<'a>], names: &mut ProteinIndex) -> Result<Vec<Row<'a>>> {
+fn group_rows<'a>(
+    groups: &'a [DecoyGroup<'a>],
+    names: &mut ProteinIndex,
+) -> Result<Vec<Row<'a>>, PeptideListError> {
     if groups.is_empty() {
-        bail!("no peptides to predict");
+        return Err(PeptideListError::NoPeptides);
     }
     let mut rows = Vec::with_capacity(groups.len());
     for (group, charge, PeptideEntry { peptide, proteins }, decoy) in entries(groups) {
-        check_mass(peptide).with_context(|| format!("peptide group {group}"))?;
+        let refused = |source| PeptideListError::Group { group, source };
+        check_mass(peptide).map_err(refused)?;
         let mut unnamed = false;
         proteins.each(&mut |name| unnamed |= name.is_empty());
         if unnamed {
-            bail!("peptide group {group}: empty protein name");
+            return Err(refused(PeptideRowError::EmptyProtein));
         }
         rows.push(Row {
             peptide: Cow::Borrowed(peptide),
@@ -73,82 +163,127 @@ fn group_rows<'a>(groups: &'a [DecoyGroup<'a>], names: &mut ProteinIndex) -> Res
 }
 
 /// The identity of a list that has no file to hash: one JSON line per entry, in order.
-pub(crate) fn digest_groups(groups: &[DecoyGroup<'_>]) -> Result<String> {
+pub(crate) fn digest_groups(groups: &[DecoyGroup<'_>]) -> String {
     let mut listing = Vec::new();
     for (group, charge, PeptideEntry { peptide, proteins }, decoy) in entries(groups) {
         let mut names = Vec::new();
         proteins.each(&mut |name| names.push(name.to_string()));
         let identity = (peptide.modified_sequence(), charge, names, decoy, group);
-        serde_json::to_writer(&mut listing, &identity)?;
+        serde_json::to_writer(&mut listing, &identity).expect("strings and numbers are JSON");
         listing.push(b'\n');
     }
-    Ok(digest_bytes(&listing))
+    digest_bytes(&listing)
 }
 
-fn read_table(path: &Path, names: &mut ProteinIndex) -> Result<Vec<Row<'static>>> {
-    let file = File::open(path).with_context(|| format!("opening peptides {}", path.display()))?;
-    let mut lines = BufReader::new(file).lines();
-    let header = lines.next().transpose()?.context("peptide TSV is empty")?;
-    let columns: Vec<&str> = header.trim_end_matches('\r').split('\t').collect();
-    let column = |name: &str| columns.iter().position(|value| *value == name);
-    let proforma_col = column("proforma").context("peptide TSV needs proforma column")?;
-    let proteins_col = column("protein_ids").context("peptide TSV needs protein_ids column")?;
-    let decoy_col = column("decoy");
-    let group_col = column("decoy_group");
+/// Where a table has its columns.
+struct Columns {
+    count: usize,
+    proforma: usize,
+    proteins: usize,
+    decoy: Option<usize>,
+    group: Option<usize>,
+}
+
+impl Columns {
+    fn find(header: &str) -> Result<Self, PeptideListError> {
+        let columns: Vec<&str> = header.trim_end_matches('\r').split('\t').collect();
+        let find = |column: &str| columns.iter().position(|name| *name == column);
+        let need = |column| find(column).ok_or(PeptideListError::MissingColumn { column });
+        Ok(Self {
+            count: columns.len(),
+            proforma: need("proforma")?,
+            proteins: need("protein_ids")?,
+            decoy: find("decoy"),
+            group: find("decoy_group"),
+        })
+    }
+}
+
+/// One line of a table.
+struct Listed<'l> {
+    peptide: Peptide,
+    charge: i64,
+    proteins: Vec<&'l str>,
+    decoy: bool,
+    group: Option<usize>,
+}
+
+fn parse_line<'l>(line: &'l str, columns: &Columns) -> Result<Listed<'l>, PeptideRowError> {
+    let fields: Vec<&str> = line.trim_end_matches('\r').split('\t').collect();
+    if fields.len() != columns.count {
+        return Err(PeptideRowError::Columns {
+            expected: columns.count,
+            found: fields.len(),
+        });
+    }
+    let notation = fields[columns.proforma];
+    let (sequence, charge) = notation.rsplit_once('/').ok_or(PeptideRowError::NoCharge)?;
+    let charge = charge.parse().map_err(|source| PeptideRowError::Charge {
+        notation: notation.to_string(),
+        source,
+    })?;
+    let peptide = Peptide::parse(sequence)?;
+    let proteins: Vec<&str> = fields[columns.proteins].split(';').map(str::trim).collect();
+    if proteins.contains(&"") {
+        return Err(PeptideRowError::EmptyProtein);
+    }
+    let decoy = match columns.decoy.map_or("", |i| fields[i].trim()) {
+        "" | "0" | "false" => false,
+        "1" | "true" => true,
+        value => {
+            return Err(PeptideRowError::Decoy {
+                value: value.to_string(),
+            })
+        }
+    };
+    let group = match columns.group.map_or("", |i| fields[i].trim()) {
+        "" if decoy => return Err(PeptideRowError::DecoyWithoutGroup),
+        "" => None,
+        value => Some(value.parse().map_err(|source| PeptideRowError::GroupId {
+            value: value.to_string(),
+            source,
+        })?),
+    };
+    check_mass(&peptide)?;
+    Ok(Listed {
+        peptide,
+        charge,
+        proteins,
+        decoy,
+        group,
+    })
+}
+
+fn read_table(
+    path: &Path,
+    names: &mut ProteinIndex,
+) -> Result<Vec<Row<'static>>, PeptideListError> {
+    let file = File::open(path).map_err(|source| PeptideListError::Open {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut lines = (1..).zip(BufReader::new(file).lines());
+    let refused = |line, source| PeptideListError::Line { line, source };
+    let (line_no, header) = lines.next().ok_or(PeptideListError::EmptyTable)?;
+    let header = header.map_err(|source| refused(line_no, source.into()))?;
+    let columns = Columns::find(&header)?;
     let mut rows = Vec::new();
     let mut ungrouped = Vec::new();
     let mut max_declared_group = 0usize;
-    for (offset, line) in lines.enumerate() {
-        let line_no = offset + 2;
-        let line = line.with_context(|| format!("reading peptide TSV line {line_no}"))?;
-        let fields: Vec<&str> = line.trim_end_matches('\r').split('\t').collect();
-        if fields.len() != columns.len() {
-            bail!(
-                "peptide TSV line {line_no}: expected {} columns, got {}",
-                columns.len(),
-                fields.len()
-            );
-        }
-        let notation = fields[proforma_col];
-        let (sequence, charge) = notation.rsplit_once('/').with_context(|| {
-            format!("peptide TSV line {line_no}: proforma must include charge, e.g. PEPTIDEK/2")
-        })?;
-        let charge: i64 = charge.parse().with_context(|| {
-            format!("peptide TSV line {line_no}: invalid charge in {notation:?}")
-        })?;
-        let peptide = Peptide::parse(sequence).with_context(|| {
-            format!("peptide TSV line {line_no}: invalid proforma {notation:?}")
-        })?;
-        let proteins: Vec<&str> = fields[proteins_col].split(';').map(str::trim).collect();
-        if proteins.contains(&"") {
-            bail!("peptide TSV line {line_no}: protein_ids must contain nonempty IDs separated by semicolons");
-        }
-        let decoy = match decoy_col.map(|i| fields[i].trim()).unwrap_or("") {
-            "" | "0" | "false" => false,
-            "1" | "true" => true,
-            value => {
-                bail!("peptide TSV line {line_no}: invalid decoy {value:?}; use true or false")
-            }
-        };
-        let declared_group = group_col
-            .map(|i| fields[i].trim())
-            .filter(|value| !value.is_empty());
-        if decoy && declared_group.is_none() {
-            bail!("peptide TSV line {line_no}: a supplied decoy needs decoy_group");
-        }
-        let group = declared_group
-            .map(|value| {
-                value.parse::<usize>().with_context(|| {
-                    format!("peptide TSV line {line_no}: decoy_group must be an integer")
-                })
-            })
-            .transpose()?;
+    for (line_no, line) in lines {
+        let line = line.map_err(|source| refused(line_no, source.into()))?;
+        let Listed {
+            peptide,
+            charge,
+            proteins,
+            decoy,
+            group,
+        } = parse_line(&line, &columns).map_err(|source| refused(line_no, source))?;
         if let Some(group) = group {
             max_declared_group = max_declared_group.max(group);
         } else {
             ungrouped.push(rows.len());
         }
-        check_mass(&peptide).with_context(|| format!("peptide TSV line {line_no}"))?;
         rows.push(Row {
             peptide: Cow::Owned(peptide),
             charge,
@@ -158,40 +293,39 @@ fn read_table(path: &Path, names: &mut ProteinIndex) -> Result<Vec<Row<'static>>
         });
     }
     if rows.is_empty() {
-        bail!("peptide TSV has no rows");
+        return Err(PeptideListError::NoPeptides);
     }
     for (offset, index) in ungrouped.into_iter().enumerate() {
         rows[index].group = max_declared_group
             .checked_add(offset + 1)
-            .context("no numeric decoy_group IDs remain for ungrouped targets")?;
+            .ok_or(PeptideListError::NoGroupIdsLeft)?;
     }
     validate_groups(&rows)?;
     Ok(rows)
 }
 
 /// Every listed peptidoform and charge, none of them twice.
-fn listed_precursors(rows: &[Row<'_>]) -> Result<HashSet<(String, i64)>> {
+fn listed_precursors(rows: &[Row<'_>]) -> Result<HashSet<(String, i64)>, PeptideListError> {
     let mut identities = HashSet::with_capacity(rows.len());
     for row in rows {
         let identity = (row.peptide.modified_sequence(), row.charge);
         if !identities.insert(identity) {
-            bail!(
-                "duplicate charged peptide in input: {}/{}",
-                row.peptide.modified_sequence(),
-                row.charge
-            );
+            return Err(PeptideListError::Duplicate {
+                peptide: row.peptide.modified_sequence(),
+                charge: row.charge,
+            });
         }
     }
     Ok(identities)
 }
 
 /// A declared group without its target is a mistyped ID, so a TSV cannot hold a lone decoy.
-fn validate_groups(rows: &[Row<'_>]) -> Result<()> {
+fn validate_groups(rows: &[Row<'_>]) -> Result<(), PeptideListError> {
     let mut groups: HashMap<usize, (usize, usize, i64)> = HashMap::new();
     for row in rows {
         let entry = groups.entry(row.group).or_insert((0, 0, row.charge));
         if entry.2 != row.charge {
-            bail!("decoy_group {:?} mixes charge states", row.group);
+            return Err(PeptideListError::MixedCharges { group: row.group });
         }
         if row.decoy {
             entry.1 += 1;
@@ -201,7 +335,11 @@ fn validate_groups(rows: &[Row<'_>]) -> Result<()> {
     }
     for (group, (targets, decoys, _)) in groups {
         if targets != 1 || decoys > 1 {
-            bail!("decoy_group {group:?} needs one target and at most one decoy; got {targets} targets and {decoys} decoys");
+            return Err(PeptideListError::GroupMembers {
+                group,
+                targets,
+                decoys,
+            });
         }
     }
     Ok(())
@@ -234,21 +372,22 @@ fn reserved_sequences<'r>(rows: &'r [Row<'_>]) -> Vec<(&'r str, Option<&'r str>)
 }
 
 /// Predict exactly the listed peptides, plus the decoys asked for.
-pub(crate) fn run_list(
+pub(crate) fn run_list<S: LibrarySink>(
     request: &LibraryRequest<'_>,
     list: List<'_>,
     output: Option<Output>,
-    make_sink: impl FnOnce(&LibraryProvenance) -> Result<Box<dyn LibrarySink>>,
-) -> Result<(LibraryStats, LibraryProvenance)> {
+    make_sink: impl FnOnce(&LibraryProvenance) -> Result<S, S::Error>,
+) -> Result<(LibraryStats, LibraryProvenance), StreamError<S::Error>> {
     let reporter = Reporter::new(request.progress);
     reporter.at(Phase::Digesting, 0, 0);
     let started = Instant::now();
     let mut names = ProteinIndex::default();
-    let mut rows = match list {
-        List::Table(path) => read_table(path, &mut names)?,
-        List::Groups(groups) => group_rows(groups, &mut names)?,
+    let rows = match list {
+        List::Table(path) => read_table(path, &mut names),
+        List::Groups(groups) => group_rows(groups, &mut names),
     };
-    let listed = listed_precursors(&rows)?;
+    let mut rows = rows.map_err(LibraryError::from)?;
+    let listed = listed_precursors(&rows).map_err(LibraryError::from)?;
     rows.sort_by(|a, b| a.peptide.sequence.cmp(&b.peptide.sequence));
     let names = names.finish();
     let reserved = reserved_sequences(&rows);
@@ -271,7 +410,9 @@ pub(crate) fn run_list(
     let model = load_model(&request.prediction, &reporter)?;
     for row in &rows {
         let limits = &model.artifact.meta.config;
-        limits.check_precursor(&row.peptide, row.charge)?;
+        limits
+            .check_precursor(&row.peptide, row.charge)
+            .map_err(|error| LibraryError::Peptides(error.into()))?;
     }
     let supply = Supply {
         stats,
@@ -312,6 +453,7 @@ pub(crate) fn run_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::WriteError;
     use crate::library::tests::{fasta_request, file, pairs};
     use crate::library::{write_library, LibraryFile};
     use crate::request::{Decoys, GroupMembers, Source};
@@ -565,24 +707,40 @@ mod tests {
         ];
         assert_eq!(told, expected.concat());
 
-        let too_charged = [group(12, target(&nameless))];
-        // A TSV refuses the lone decoy, as a mistyped group.
-        let lone = table("PECTDIEK/2\tP1\ttrue\t1\n");
-        let massless = table("AAXGEFK/2\tP1\tfalse\t1\n");
-        let misnumbered = table("PEPTIDEK/2\tP1\tfalse\tpair-1\n");
-        for (source, reason) in [
-            (Source::Peptides(&too_charged), "charge 12 is out of range"),
-            (Source::Table(lone.path()), "needs one target"),
-            (Source::Table(massless.path()), "unsupported residue"),
-            (Source::Table(misnumbered.path()), "integer"),
-        ] {
+        fn refusal(source: Source<'_>) -> PeptideListError {
             let out = Scratch::holding("refused.mzspeclib.txt", "the previous library");
             let request = request(source, Decoys::PseudoReverse);
             let error = write_library(&request, &file(out.path())).unwrap_err();
-            assert!(format!("{error:#}").contains(reason), "{error:#}");
             let kept = std::fs::read_to_string(out.path()).unwrap();
             assert_eq!(kept, "the previous library");
+            match error {
+                WriteError::Library(LibraryError::Peptides(error)) => error,
+                other => panic!("{other}"),
+            }
         }
+        let refused_row = |row| match refusal(Source::Table(table(row).path())) {
+            PeptideListError::Line { line: 2, source } => source,
+            other => panic!("{other}"),
+        };
+        let too_charged = [group(12, target(&nameless))];
+        assert!(matches!(
+            refusal(Source::Peptides(&too_charged)),
+            PeptideListError::Unsupported(UnsupportedPrecursor { charge: 12, .. })
+        ));
+        // A TSV refuses the lone decoy, as a mistyped group.
+        let lone = table("PECTDIEK/2\tP1\ttrue\t1\n");
+        assert!(matches!(
+            refusal(Source::Table(lone.path())),
+            PeptideListError::GroupMembers { targets: 0, .. }
+        ));
+        assert!(matches!(
+            refused_row("AAXGEFK/2\tP1\tfalse\t1\n"),
+            PeptideRowError::Unsupported { .. }
+        ));
+        assert!(matches!(
+            refused_row("PEPTIDEK/2\tP1\tfalse\tpair-1\n"),
+            PeptideRowError::GroupId { .. }
+        ));
     }
 
     #[test]

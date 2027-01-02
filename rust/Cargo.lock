@@ -65,12 +65,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "anyhow"
-version = "1.0.104"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
-
-[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -352,18 +346,17 @@ dependencies = [
 name = "msspeculator-cli"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "clap",
  "msspeculator-core",
  "msspeculator-inference",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
 name = "msspeculator-core"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "blake2",
  "libm",
  "ndarray",
@@ -372,25 +365,25 @@ dependencies = [
  "safetensors",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
 name = "msspeculator-inference"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "clap",
  "flate2",
  "msspeculator-core",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
 name = "msspeculator_rs"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "msspeculator-core",
  "ndarray",
  "numpy",
@@ -748,6 +741,27 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys",
+]
+
+[[package]]
+name = "thiserror"
+version = "2.0.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4dc5c747d4823c24c0773989248e657999da4f3e6eba09d54d797c5f3f74dced"
+dependencies = [
+ "thiserror-impl",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "2.0.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "285a655135c72c8fd80c76908cedb9aeff76faef0b3dc113efee16578a50aa0d"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.3",
+ "unicode-ident",
 ]
 
 [[package]]

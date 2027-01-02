@@ -9,14 +9,36 @@
 //! Anything too large for version control does not belong here. It would be a *runtime* fetch
 //! into a cache, which leaves this property intact.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Context, Result};
 use blake2::digest::consts::U32;
 use blake2::{Blake2b, Digest};
 use serde::{Deserialize, Serialize};
 
-use crate::artifact::Artifact;
+use crate::artifact::{Artifact, ArtifactError};
+
+/// A `builtin:` name this build does not carry.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("unknown builtin model {name:?}; this build carries: {}", names().join(", "))]
+pub struct UnknownBuiltin {
+    pub name: String,
+}
+
+/// Why [`load_model`] has no model for a spec.
+#[derive(Debug, thiserror::Error)]
+pub enum ModelLoadError {
+    #[error(transparent)]
+    UnknownBuiltin(#[from] UnknownBuiltin),
+    #[error(transparent)]
+    Artifact(#[from] ArtifactError),
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("hashing {}", path.display())]
+pub struct HashFileError {
+    pub path: PathBuf,
+    pub source: std::io::Error,
+}
 
 /// Prefix that addresses a bundled artifact rather than a filesystem path.
 pub const BUILTIN_PREFIX: &str = "builtin:";
@@ -82,15 +104,12 @@ impl ModelSource {
     ///
     /// The only place a `--model` string is interpreted, so the command line, [`load_model`] and
     /// a library's provenance cannot disagree about what one means.
-    pub fn from_spec(spec: &str) -> Result<Self> {
+    pub fn from_spec(spec: &str) -> Result<Self, UnknownBuiltin> {
         match spec.strip_prefix(BUILTIN_PREFIX) {
             Some(name) => BuiltinModel::from_name(name)
                 .map(Self::Builtin)
-                .ok_or_else(|| {
-                    anyhow!(
-                        "unknown builtin model {name:?}; this build carries: {}",
-                        names().join(", ")
-                    )
+                .ok_or_else(|| UnknownBuiltin {
+                    name: name.to_string(),
                 }),
             None => Ok(Self::File(PathBuf::from(spec))),
         }
@@ -109,7 +128,7 @@ impl ModelSource {
     /// Beside [`spec`](Self::spec) because the two answer one question — which model is this —
     /// and a caller should not have to know that a bundled artifact's digest is a recorded
     /// constant while a file's is a full read of it.
-    pub fn digest(&self) -> Result<String> {
+    pub fn digest(&self) -> Result<String, HashFileError> {
         match self {
             Self::Builtin(model) => Ok(model.digest().to_string()),
             Self::File(path) => digest_file(path),
@@ -143,10 +162,16 @@ pub fn digest_bytes(bytes: &[u8]) -> String {
 }
 
 /// blake2b-256 of a file's bytes, hex, streamed so a multi-GB input is not held in memory.
-pub fn digest_file(path: &std::path::Path) -> Result<String> {
+pub fn digest_file(path: &Path) -> Result<String, HashFileError> {
+    hash_file(path).map_err(|source| HashFileError {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn hash_file(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
-    let mut file =
-        std::fs::File::open(path).with_context(|| format!("hashing {}", path.display()))?;
+    let mut file = std::fs::File::open(path)?;
     let mut hasher = Hasher::new();
     let mut buffer = vec![0u8; 1 << 20];
     loop {
@@ -165,28 +190,31 @@ pub fn names() -> Vec<&'static str> {
 }
 
 /// Load one of the artifacts compiled into this crate.
-pub fn load_builtin(model: BuiltinModel) -> Result<LoadedModel> {
-    Ok(LoadedModel {
-        artifact: Artifact::from_bytes(model.bytes())
-            .with_context(|| format!("loading builtin model {}", model.name()))?,
+pub fn load_builtin(model: BuiltinModel) -> LoadedModel {
+    LoadedModel {
+        artifact: Artifact::from_bytes(model.bytes()).expect("the weights in this build load"),
         spec: ModelSource::Builtin(model).spec(),
         digest: model.digest().to_string(),
-    })
+    }
 }
 
 /// Load a model from a typed source.
-pub fn load_source(source: ModelSource) -> Result<LoadedModel> {
+pub fn load_source(source: ModelSource) -> Result<LoadedModel, ArtifactError> {
     match source {
-        ModelSource::Builtin(model) => load_builtin(model),
+        ModelSource::Builtin(model) => Ok(load_builtin(model)),
         ModelSource::File(path) => {
-            let spec = path.to_string_lossy().into_owned();
-            let bytes = std::fs::read(&path).with_context(|| format!("reading {spec}"))?;
-            Ok(LoadedModel {
-                artifact: Artifact::from_bytes(&bytes)
-                    .with_context(|| format!("loading {spec}"))?,
-                spec,
-                digest: digest_bytes(&bytes),
-            })
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(source) => return Err(ArtifactError::Read { path, source }),
+            };
+            match Artifact::from_bytes(&bytes) {
+                Ok(artifact) => Ok(LoadedModel {
+                    artifact,
+                    spec: path.to_string_lossy().into_owned(),
+                    digest: digest_bytes(&bytes),
+                }),
+                Err(source) => Err(ArtifactError::Format { path, source }),
+            }
         }
     }
 }
@@ -212,8 +240,8 @@ impl std::fmt::Debug for LoadedModel {
 }
 
 /// Load `builtin:<name>` from the binary, or anything else as a filesystem path.
-pub fn load_model(spec: &str) -> Result<LoadedModel> {
-    load_source(ModelSource::from_spec(spec)?)
+pub fn load_model(spec: &str) -> Result<LoadedModel, ModelLoadError> {
+    Ok(load_source(ModelSource::from_spec(spec)?)?)
 }
 
 #[cfg(test)]
@@ -257,7 +285,7 @@ mod tests {
             ModelSource::Builtin(BuiltinModel::SmallV0)
                 .digest()
                 .unwrap(),
-            load_builtin(BuiltinModel::SmallV0).unwrap().digest
+            load_builtin(BuiltinModel::SmallV0).digest
         );
         // Streaming a file in chunks and hashing it whole are two paths to one identity: a check
         // reads the model with `digest_file` while the build hashes the bytes it loaded, and a

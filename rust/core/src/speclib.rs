@@ -11,12 +11,11 @@
 //! implementations is a contract that will drift.
 
 use std::collections::HashMap;
-use std::path::Path;
-
-use anyhow::{anyhow, bail, Context, Result};
+use std::num::{ParseFloatError, ParseIntError};
+use std::path::{Path, PathBuf};
 
 use crate::chem::ION_TYPES;
-use crate::peptide::{ModSpec, Peptide, Site};
+use crate::peptide::{ModSpec, ModSpecError, Peptide, Site};
 use crate::proforma::unimod_spec;
 
 /// A file mass is matched to a declared modification within this tolerance.
@@ -33,6 +32,71 @@ pub const AUTO_TOLERANCE: f64 = 1e-4;
 /// pointing an accession at an unrelated mass.
 pub const DECLARED_TOLERANCE: f64 = 0.01;
 
+/// Why a library's modified sequence cannot be read.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum LibraryPeptideError {
+    #[error("unterminated modification in {text:?}")]
+    Unterminated { text: String },
+    #[error(
+        "modification {token:?} in {text:?} is not a mass shift; only mass-shift libraries are \
+         read"
+    )]
+    NotAMassShift {
+        token: String,
+        text: String,
+        source: ParseFloatError,
+    },
+    #[error("unexpected character {character:?} in modified sequence {text:?}")]
+    UnexpectedCharacter { character: char, text: String },
+    #[error("modified sequence {text:?} has no residues")]
+    NoResidues { text: String },
+    /// The alias, not the library, is at fault.
+    #[error(
+        "declared mass {observed} for UNIMOD:{accession} is {:.4} Da from its true delta \
+         {table:.6}; stating an observed mass explains a rounded spelling, not a different \
+         modification",
+        (.observed - .table).abs()
+    )]
+    DeclaredMass {
+        accession: u32,
+        observed: f64,
+        table: f64,
+    },
+    #[error(transparent)]
+    Modification(#[from] ModSpecError),
+}
+
+/// Why a spectral library cannot be read. Rows are counted from 1, after the header.
+#[derive(Debug, thiserror::Error)]
+pub enum SpeclibError {
+    #[error("reading spectral library {}", path.display())]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("spectral library is empty")]
+    Empty,
+    #[error(
+        "unrecognised spectral library header; expected either a DIA-NN export \
+         (FragmentSeriesNumber, transition_group_id) or a Spectronaut export (FragmentNumber, \
+         ModifiedPeptide), found columns: {}",
+        columns.join(", ")
+    )]
+    UnknownHeader { columns: Vec<String> },
+    #[error("library is missing the {column:?} column")]
+    MissingColumn { column: String },
+    #[error("row {row} has {fields} fields, too few")]
+    ShortRow { row: u64, fields: usize },
+    #[error("row {row} has an unreadable precursor charge")]
+    Charge { row: u64, source: ParseIntError },
+    #[error("row {row} has an unreadable retention time")]
+    Retention { row: u64, source: ParseFloatError },
+    #[error("row {row} has a fragment intensity of {intensity}; it must be a finite number")]
+    Intensity { row: u64, intensity: f32 },
+    #[error(transparent)]
+    Peptide(#[from] LibraryPeptideError),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpeclibFormat {
     /// `ModifiedPeptide`, `Tr_recalibrated`, `FragmentNumber`, `Decoy`.
@@ -47,7 +111,7 @@ impl SpeclibFormat {
     /// Ordered specific to generic: the DIA-NN export is a superset of the Spectronaut columns,
     /// so its distinguishing columns are tested first or every DIA-NN file would read as
     /// Spectronaut and lose its run identity.
-    pub fn detect(header: &str) -> Result<Self> {
+    pub fn detect(header: &str) -> Result<Self, SpeclibError> {
         let columns: Vec<&str> = header.trim_end_matches(['\r', '\n']).split('\t').collect();
         let has = |name: &str| columns.contains(&name);
         if has("FragmentSeriesNumber") && has("transition_group_id") {
@@ -56,12 +120,9 @@ impl SpeclibFormat {
         if has("FragmentNumber") && has("ModifiedPeptide") {
             return Ok(Self::SpectronautTsv);
         }
-        bail!(
-            "unrecognised spectral library header; expected either a DIA-NN export \
-             (FragmentSeriesNumber, transition_group_id) or a Spectronaut export \
-             (FragmentNumber, ModifiedPeptide), found columns: {}",
-            columns.join(", ")
-        )
+        Err(SpeclibError::UnknownHeader {
+            columns: columns.into_iter().map(str::to_string).collect(),
+        })
     }
 
     fn columns(self) -> Columns {
@@ -205,30 +266,29 @@ pub fn fragment_cell(kind: char, ordinal: usize, charge: u8, length: usize) -> O
     } else {
         length - 1 - ordinal
     };
-    Some((site as u16, ion))
+    Some((u16::try_from(site).ok()?, ion))
 }
 
 /// Resolve one mass shift against the declared aliases.
-fn resolve_mass(shift: f64, aliases: &[ModAlias]) -> Result<Option<ModSpec>> {
+fn resolve_mass(shift: f64, aliases: &[ModAlias]) -> Result<Option<ModSpec>, LibraryPeptideError> {
     for alias in aliases {
-        let table = unimod_spec(alias.accession)?.delta_mass()?;
+        let declared = unimod_spec(alias.accession).map_err(ModSpecError::from)?;
+        let table = declared.delta_mass()?;
         let target = match alias.observed_mass {
             Some(observed) => {
                 if (observed - table).abs() > DECLARED_TOLERANCE {
-                    bail!(
-                        "declared mass {observed} for UNIMOD:{} is {:.4} Da from its true delta \
-                         {table:.6}; stating an observed mass explains a rounded spelling, not a \
-                         different modification",
-                        alias.accession,
-                        (observed - table).abs()
-                    );
+                    return Err(LibraryPeptideError::DeclaredMass {
+                        accession: alias.accession,
+                        observed,
+                        table,
+                    });
                 }
                 observed
             }
             None => table,
         };
         if (shift - target).abs() <= AUTO_TOLERANCE {
-            return Ok(Some(unimod_spec(alias.accession)?));
+            return Ok(Some(declared));
         }
     }
     Ok(None)
@@ -243,7 +303,7 @@ pub fn parse_library_peptide(
     text: &str,
     aliases: &[ModAlias],
     unmapped: &mut Vec<String>,
-) -> Result<Peptide> {
+) -> Result<Peptide, LibraryPeptideError> {
     let text = text.trim().trim_matches('_');
     let mut sequence = String::with_capacity(text.len());
     let mut mods: Vec<(Site, ModSpec)> = Vec::new();
@@ -262,12 +322,19 @@ pub fn parse_library_peptide(
                     token.push(inner);
                 }
                 if !closed {
-                    bail!("unterminated modification in {text:?}");
+                    return Err(LibraryPeptideError::Unterminated {
+                        text: text.to_string(),
+                    });
                 }
-                let shift: f64 = token
-                    .trim()
-                    .parse()
-                    .with_context(|| format!("modification {token:?} in {text:?} is not a mass shift; only mass-shift libraries are read"))?;
+                let shift: f64 =
+                    token
+                        .trim()
+                        .parse()
+                        .map_err(|source| LibraryPeptideError::NotAMassShift {
+                            token: token.clone(),
+                            text: text.to_string(),
+                            source,
+                        })?;
                 // A shift before any residue belongs to the N terminus; otherwise it belongs to
                 // the residue just written.
                 let site = if sequence.is_empty() {
@@ -287,29 +354,40 @@ pub fn parse_library_peptide(
             }
             c if c.is_ascii_alphabetic() => sequence.push(c.to_ascii_uppercase()),
             c if c.is_whitespace() => {}
-            other => bail!("unexpected character {other:?} in modified sequence {text:?}"),
+            character => {
+                return Err(LibraryPeptideError::UnexpectedCharacter {
+                    character,
+                    text: text.to_string(),
+                })
+            }
         }
     }
     if sequence.is_empty() {
-        bail!("modified sequence {text:?} has no residues");
+        return Err(LibraryPeptideError::NoResidues {
+            text: text.to_string(),
+        });
     }
     Ok(Peptide::new(sequence, mods))
 }
 
-fn header_index(header: &[&str], name: &str) -> Result<usize> {
+fn header_index(header: &[&str], name: &str) -> Result<usize, SpeclibError> {
     header
         .iter()
         .position(|column| *column == name)
-        .ok_or_else(|| anyhow!("library is missing the {name:?} column"))
+        .ok_or_else(|| SpeclibError::MissingColumn {
+            column: name.to_string(),
+        })
 }
 
 /// Read a spectral library into one record per precursor.
 pub fn read_speclib(
     path: &Path,
     spec: &LibrarySpec,
-) -> Result<(Vec<LibraryPrecursor>, LibraryStats)> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("reading spectral library {}", path.display()))?;
+) -> Result<(Vec<LibraryPrecursor>, LibraryStats), SpeclibError> {
+    let text = std::fs::read_to_string(path).map_err(|source| SpeclibError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
     read_speclib_str(&text, spec)
 }
 
@@ -317,9 +395,9 @@ pub fn read_speclib(
 pub fn read_speclib_str(
     text: &str,
     spec: &LibrarySpec,
-) -> Result<(Vec<LibraryPrecursor>, LibraryStats)> {
+) -> Result<(Vec<LibraryPrecursor>, LibraryStats), SpeclibError> {
     let mut lines = text.lines();
-    let header_line = lines.next().context("spectral library is empty")?;
+    let header_line = lines.next().ok_or(SpeclibError::Empty)?;
     let format = SpeclibFormat::detect(header_line)?;
     let columns = format.columns();
     let header: Vec<&str> = header_line.trim_end_matches('\r').split('\t').collect();
@@ -351,11 +429,12 @@ pub fn read_speclib_str(
         }
         stats.rows += 1;
         let fields: Vec<&str> = line.trim_end_matches('\r').split('\t').collect();
-        let field = |index: usize| -> Result<&str> {
-            fields
-                .get(index)
-                .copied()
-                .ok_or_else(|| anyhow!("row {} has {} fields, too few", stats.rows, fields.len()))
+        let row = stats.rows;
+        let field = |index: usize| {
+            fields.get(index).copied().ok_or(SpeclibError::ShortRow {
+                row,
+                fields: fields.len(),
+            })
         };
         if let Some(index) = decoy_at {
             let raw = field(index)?.trim();
@@ -376,7 +455,7 @@ pub fn read_speclib_str(
         let charge: u8 = field(charge_at)?
             .trim()
             .parse()
-            .with_context(|| format!("row {} has an unreadable precursor charge", stats.rows))?;
+            .map_err(|source| SpeclibError::Charge { row, source })?;
         let key = (sequence.clone(), charge);
         if !precursors.contains_key(&key) {
             let peptide =
@@ -384,7 +463,7 @@ pub fn read_speclib_str(
             let retention: f32 = field(retention_at)?
                 .trim()
                 .parse()
-                .with_context(|| format!("row {} has an unreadable retention time", stats.rows))?;
+                .map_err(|source| SpeclibError::Retention { row, source })?;
             let ion_mobility = match mobility_at {
                 Some(index) => field(index)?.trim().parse::<f32>().ok(),
                 None => None,
@@ -410,7 +489,10 @@ pub fn read_speclib_str(
         let kind = field(kind_at)?.trim().chars().next().unwrap_or('?');
         let ordinal: usize = field(ordinal_at)?.trim().parse().unwrap_or(0);
         let fragment_charge: u8 = field(fragment_charge_at)?.trim().parse().unwrap_or(0);
-        let intensity: f32 = field(intensity_at)?.trim().parse().unwrap_or(0.0);
+        let intensity: f32 = field(intensity_at)?.trim().parse().unwrap_or(f32::NAN);
+        if !intensity.is_finite() {
+            return Err(SpeclibError::Intensity { row, intensity });
+        }
         match fragment_cell(kind, ordinal, fragment_charge, length).filter(|_| lossless) {
             Some((site, ion)) => entry.fragments.push(Fragment {
                 site,
@@ -522,6 +604,20 @@ _PEPT[+79.96633]IDEK_\tPEPTIDEK\t540.1\t2\t0.40\t0.9\tP1\t0\t120.0\t0.7\tb\t3\t1
     }
 
     #[test]
+    fn a_fragment_intensity_that_is_not_finite_is_refused() {
+        for spelled in ["NaN", "nan", "inf", "NA", ""] {
+            let library = SPECTRONAUT.replace("200.0\t1.0\ty", &format!("200.0\t{spelled}\ty"));
+            assert!(
+                matches!(
+                    read_speclib_str(&library, &spec(vec![])),
+                    Err(SpeclibError::Intensity { row: 2, .. })
+                ),
+                "{spelled}"
+            );
+        }
+    }
+
+    #[test]
     fn an_undeclared_mass_is_reported_rather_than_invented() {
         let (precursors, stats) = read_speclib_str(SPECTRONAUT, &spec(vec![])).unwrap();
         assert_eq!(stats.unmapped_masses, vec!["[+79.96633]".to_string()]);
@@ -554,7 +650,11 @@ _PEPT[+79.96633]IDEK_\tPEPTIDEK\t540.1\t2\t0.40\t0.9\tP1\t0\t120.0\t0.7\tb\t3\t1
             accession: 2057,
             observed_mass: Some(79.96633),
         }]);
-        let error = read_speclib_str(&rounded, &wrong).unwrap_err().to_string();
-        assert!(error.contains("from its true delta"), "{error}");
+        assert!(matches!(
+            read_speclib_str(&rounded, &wrong),
+            Err(SpeclibError::Peptide(
+                LibraryPeptideError::DeclaredMass { .. }
+            ))
+        ));
     }
 }

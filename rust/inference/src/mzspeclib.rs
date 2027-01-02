@@ -15,8 +15,6 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::Path;
 
-use anyhow::Result;
-
 use crate::library::{LibrarySink, SpectrumRow};
 use crate::provenance::{flatten, LibraryProvenance};
 
@@ -45,8 +43,25 @@ const VALUE_ACCESSION: &str = "MS:1003276";
 /// the end of a multi-gigabyte file would be the same as reading the library.
 const MAGIC: &str = "<mzSpecLib>";
 
+/// A provenance value that an attribute, which is one line, cannot hold.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{key} contains a line ending, which an mzSpecLib attribute cannot carry: {value:?}")]
+pub struct UnrepresentableValue {
+    pub key: String,
+    pub value: String,
+}
+
+/// Why an [`MzSpecLibSink`] stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum MzSpecLibError {
+    #[error(transparent)]
+    Write(#[from] std::io::Error),
+    #[error(transparent)]
+    Unrepresentable(#[from] UnrepresentableValue),
+}
+
 pub struct MzSpecLibSink<W: Write> {
-    writer: W,
+    pub(crate) writer: W,
     name: String,
     spectra: u64,
 }
@@ -140,13 +155,12 @@ pub(crate) fn header_attributes(reader: impl BufRead) -> BTreeMap<String, String
 /// Asked twice on purpose. [`MzSpecLibSink::header`] asks because it is the authority on what it
 /// can write, and [`crate::library::write_library`] asks before it creates the file, because a
 /// library must not be truncated for a run that was going to fail anyway.
-pub(crate) fn check_representable(provenance: &LibraryProvenance) -> Result<()> {
+pub(crate) fn check_representable(
+    provenance: &LibraryProvenance,
+) -> Result<(), UnrepresentableValue> {
     for (key, value) in attributes(provenance) {
         if value.contains(['\n', '\r']) {
-            anyhow::bail!(
-                "{key} contains a line ending, which an mzSpecLib attribute cannot carry: \
-                 {value:?}"
-            );
+            return Err(UnrepresentableValue { key, value });
         }
     }
     Ok(())
@@ -174,7 +188,9 @@ fn annotation(ion: &str, ordinal: i64, charge: i64) -> String {
 }
 
 impl<W: Write + Send> LibrarySink for MzSpecLibSink<W> {
-    fn header(&mut self, provenance: &LibraryProvenance) -> Result<()> {
+    type Error = MzSpecLibError;
+
+    fn header(&mut self, provenance: &LibraryProvenance) -> Result<(), MzSpecLibError> {
         writeln!(self.writer, "{MAGIC}")?;
         writeln!(
             self.writer,
@@ -238,7 +254,7 @@ impl<W: Write + Send> LibrarySink for MzSpecLibSink<W> {
         Ok(())
     }
 
-    fn spectrum(&mut self, row: &SpectrumRow<'_>) -> Result<()> {
+    fn spectrum(&mut self, row: &SpectrumRow<'_>) -> Result<(), MzSpecLibError> {
         self.spectra += 1;
         let index = self.spectra;
         let ion = format!("{}/{}", row.proforma, row.charge);
@@ -366,7 +382,7 @@ impl<W: Write + Send> LibrarySink for MzSpecLibSink<W> {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<()> {
+    fn finish(&mut self) -> Result<(), MzSpecLibError> {
         self.writer.flush()?;
         Ok(())
     }
@@ -559,9 +575,10 @@ mod tests {
         let mut provenance = provenance();
         provenance.settings.context.chrom = Some("ds\nA".into());
         let mut sink = MzSpecLibSink::new(Vec::new(), Path::new("lib.mzspeclib.txt"));
-        let error = sink.header(&provenance).unwrap_err().to_string();
-        assert!(error.contains("context.chrom"), "{error}");
-        assert!(error.contains("line ending"), "{error}");
+        let Err(MzSpecLibError::Unrepresentable(refused)) = sink.header(&provenance) else {
+            panic!("a line ending was written")
+        };
+        assert_eq!(refused.key, "context.chrom");
     }
 
     #[test]

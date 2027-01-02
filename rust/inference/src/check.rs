@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
-use anyhow::Result;
+use msspeculator_core::builtin::HashFileError;
 
 use crate::provenance::{sidecar_path, Settings};
 use crate::request::LibraryRequest;
@@ -93,7 +93,7 @@ pub fn check_library(
     library: &Path,
     sidecar: Option<&Path>,
     request: &LibraryRequest<'_>,
-) -> Result<LibraryCheck> {
+) -> Result<LibraryCheck, HashFileError> {
     let expected = Settings::resolve(request, &request.prediction.model.digest()?)?;
     Ok(check_against(library, sidecar, &expected))
 }

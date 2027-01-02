@@ -19,19 +19,34 @@
 //! assert_eq!(digest.precursors.max_charge, 3);
 //! assert_eq!(digest.digestion.min_length, 8);
 //! let request = prediction.request(digest.fasta("proteome.fasta".as_ref()));
-//! # Ok::<(), anyhow::Error>(())
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 use std::path::Path;
 
-use anyhow::{bail, Result};
+use msspeculator_core::builtin::UnknownBuiltin;
 use msspeculator_core::ModelSource;
 use serde::{Deserialize, Serialize};
 
-use crate::library::PrecursorMzRange;
+use crate::library::{MzRangeError, PrecursorMzRange};
 use crate::request::{
     Decoys, Digestion, LibraryRequest, Modifications, PrecursorRules, PredictionSettings, Source,
 };
+
+/// Settings that do not go together, or name something that does not exist.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum SettingsError {
+    #[error("a precursor m/z range needs both its minimum and its maximum")]
+    HalfMzRange,
+    #[error(transparent)]
+    MzRange(#[from] MzRangeError),
+    #[error("a decoy method or seed needs decoys to be on")]
+    DecoysOff,
+    #[error("a decoy seed needs the shuffle decoy method")]
+    SeedWithoutShuffle,
+    #[error(transparent)]
+    Model(#[from] UnknownBuiltin),
+}
 
 /// What a user chose, on a command line or in a configuration file. `None` was not chosen.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, clap::Args)]
@@ -256,8 +271,8 @@ impl DigestOptions {
     ///
     /// # Errors
     ///
-    /// Half a precursor m/z range.
-    pub fn resolve(self) -> Result<ResolvedDigest> {
+    /// Half a precursor m/z range, or one [`PrecursorMzRange::new`] refuses.
+    pub fn resolve(self) -> Result<ResolvedDigest, SettingsError> {
         let Self {
             missed_cleavages: Some(missed_cleavages),
             min_length: Some(min_length),
@@ -276,9 +291,7 @@ impl DigestOptions {
         let mz_range = match (min_precursor_mz, max_precursor_mz) {
             (Some(min), Some(max)) => Some(PrecursorMzRange::new(min, max)?),
             (None, None) => None,
-            (Some(_), None) | (None, Some(_)) => {
-                bail!("a precursor m/z range needs both its minimum and its maximum")
-            }
+            (Some(_), None) | (None, Some(_)) => return Err(SettingsError::HalfMzRange),
         };
         Ok(ResolvedDigest {
             digestion: Digestion {
@@ -341,12 +354,12 @@ impl PredictionOptions {
     /// # Errors
     ///
     /// An unknown built-in model, or a decoy setting that nothing would use.
-    pub fn resolve(self) -> Result<ResolvedPrediction> {
+    pub fn resolve(self) -> Result<ResolvedPrediction, SettingsError> {
         if self.decoys.is_none() && (self.decoy_method.is_some() || self.decoy_seed.is_some()) {
-            bail!("a decoy method or seed needs decoys to be on");
+            return Err(SettingsError::DecoysOff);
         }
         if self.decoy_seed.is_some() && self.decoy_method != Some(DecoyMethod::Shuffle) {
-            bail!("a decoy seed needs the shuffle decoy method");
+            return Err(SettingsError::SeedWithoutShuffle);
         }
         let Self {
             model: Some(model),

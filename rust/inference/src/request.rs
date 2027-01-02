@@ -2,13 +2,23 @@
 
 use std::path::Path;
 
-use anyhow::{bail, Result};
 use msspeculator_core::peptide::Peptide;
 use msspeculator_core::{ModelSource, MsContext};
 
 use crate::library::PrecursorMzRange;
 use crate::progress::ProgressFn;
 use crate::proteome::ProteinNames;
+
+/// A request that makes no library, whatever its source holds.
+#[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
+pub enum RequestError {
+    #[error("min_intensity must be in [0, 1], got {value}")]
+    MinIntensity { value: f64 },
+    #[error("invalid charge range {min}..={max}")]
+    ChargeRange { min: i64, max: i64 },
+    #[error("invalid peptide length range {min}..={max}")]
+    LengthRange { min: usize, max: usize },
+}
 
 /// Everything that decides what a library contains.
 ///
@@ -159,10 +169,12 @@ impl<'a> GroupMembers<'a> {
 impl LibraryRequest<'_> {
     /// The settings that can be refused without reading anything, so a caller can ask before
     /// committing to a run.
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<(), RequestError> {
         let min_intensity = self.prediction.min_intensity;
         if !(0.0..=1.0).contains(&min_intensity) {
-            bail!("min_intensity must be in [0, 1], got {min_intensity}");
+            return Err(RequestError::MinIntensity {
+                value: min_intensity,
+            });
         }
         let Source::Fasta {
             path: _,
@@ -174,18 +186,16 @@ impl LibraryRequest<'_> {
             return Ok(());
         };
         if precursors.min_charge < 1 || precursors.max_charge < precursors.min_charge {
-            bail!(
-                "invalid charge range {}..={}",
-                precursors.min_charge,
-                precursors.max_charge
-            );
+            return Err(RequestError::ChargeRange {
+                min: precursors.min_charge,
+                max: precursors.max_charge,
+            });
         }
         if digestion.min_length < 2 || digestion.max_length < digestion.min_length {
-            bail!(
-                "invalid peptide length range {}..={}",
-                digestion.min_length,
-                digestion.max_length
-            );
+            return Err(RequestError::LengthRange {
+                min: digestion.min_length,
+                max: digestion.max_length,
+            });
         }
         Ok(())
     }

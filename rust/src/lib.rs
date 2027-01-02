@@ -20,8 +20,14 @@ use msspeculator_core::peptide::{ModSpec, Peptide as CorePeptide, Site};
 use msspeculator_core::split as speclib_split;
 use msspeculator_core::{bucket, irt, proforma, speclib, tokenize, unimod, Artifact};
 
-fn to_pyerr(e: anyhow::Error) -> PyErr {
-    pyo3::exceptions::PyValueError::new_err(e.to_string())
+fn to_pyerr(error: impl std::error::Error) -> PyErr {
+    let mut message = error.to_string();
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        message += &format!(": {error}");
+        cause = error.source();
+    }
+    pyo3::exceptions::PyValueError::new_err(message)
 }
 
 /// Python-side `site` is `int | "n" | "c"`.
@@ -222,9 +228,8 @@ fn unimod_title(accession: u32) -> Option<String> {
 /// Mass delta in Daltons for one unbracketed ProForma descriptor, e.g. `"UNIMOD:35"`.
 #[pyfunction]
 fn mod_delta(descriptor: &str) -> PyResult<f64> {
-    proforma::parse_descriptor(descriptor)
-        .and_then(|spec| spec.delta_mass())
-        .map_err(to_pyerr)
+    let spec = proforma::parse_descriptor(descriptor).map_err(to_pyerr)?;
+    spec.delta_mass().map_err(to_pyerr)
 }
 
 /// 6-element composition delta for one unbracketed ProForma descriptor, in
@@ -246,6 +251,13 @@ fn collate<'py>(
     peptides: Vec<PyRef<'py, Peptide>>,
     charges: Vec<i64>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    if peptides.len() != charges.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "{} peptides with {} charges",
+            peptides.len(),
+            charges.len()
+        )));
+    }
     let core_peptides: Vec<CorePeptide> = peptides.iter().map(|p| p.inner.clone()).collect();
     let a = tokenize::collate(&core_peptides, &charges).map_err(to_pyerr)?;
     let d = PyDict::new_bound(py);
@@ -286,7 +298,7 @@ fn collate_prepared<'py>(
     let peptides = proforma
         .iter()
         .map(|sequence| proforma::parse_peptide(sequence))
-        .collect::<anyhow::Result<Vec<_>>>()
+        .collect::<Result<Vec<_>, _>>()
         .map_err(to_pyerr)?;
     let a = tokenize::collate(&peptides, &charges).map_err(to_pyerr)?;
     let d = PyDict::new_bound(py);
@@ -343,12 +355,12 @@ fn bucket_fragment_mz<'py>(
 ) -> PyResult<FragmentMzResult<'py>> {
     let rm: Array2<f64> = residue_mass.as_array().to_owned();
     let ch: Array1<i64> = charge.as_array().to_owned();
-    let (mz, pmz) = bucket::bucket_fragment_mz(&rm, &ch);
+    let (mz, pmz) = bucket::bucket_fragment_mz(&rm, &ch).map_err(to_pyerr)?;
     Ok((mz.into_pyarray_bound(py), pmz.into_pyarray_bound(py)))
 }
 
-/// Cell a fragment occupies on the MS2 target grid: `(site, ion_column)`, or `None` if the ion
-/// does not exist for a peptide of that length.
+/// Cell a fragment occupies on the MS2 target grid: `(site, ion_column)`. Raises `ValueError` if
+/// the ion does not exist for a peptide of that length.
 ///
 /// The mapping the preparation ETL fills the grid with. Exposed so a Python reader of a vendored
 /// spectrum lands on the same cells the Rust doctor does; recomputing the site from an ordinal by

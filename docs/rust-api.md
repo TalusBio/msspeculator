@@ -16,7 +16,6 @@ The crates are currently consumed from a checkout:
 [dependencies]
 msspeculator-core = { path = "../msspeculator/rust/core" }
 msspeculator-inference = { path = "../msspeculator/rust/inference" }
-anyhow = "1"
 ```
 
 Pin a Git revision when building a service. The artifact reader checks its format version, but a
@@ -27,10 +26,9 @@ floating branch can still change prediction behavior.
 Built-in model selection is typed. External artifacts use `ModelSource::File`:
 
 ```rust,no_run
-use anyhow::Result;
 use msspeculator_core::{load_source, predict, BuiltinModel, ModelSource};
 
-fn main() -> Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let loaded = load_source(ModelSource::Builtin(BuiltinModel::SmallV0))?;
     let result = predict(
         &loaded.artifact,
@@ -57,11 +55,11 @@ peptidoform's charges consecutively so it is encoded once.
 
 ```rust,no_run
 use msspeculator_core::{
-    predict_precursors, Artifact, MsContext, Precursor, PreparedContext,
+    predict_precursors, Artifact, MsContext, Precursor, PredictError, PreparedContext,
 };
 use msspeculator_core::peptide::Peptide;
 
-fn run(artifact: &Artifact) -> anyhow::Result<()> {
+fn run(artifact: &Artifact) -> Result<(), PredictError> {
     let ms = MsContext::Named("Evosep60SPD_heron".into());
     let context = PreparedContext::new(artifact, Some(&ms), None)?;
     let peptider = Peptide::parse("PEPTIDER")?;
@@ -95,10 +93,10 @@ use std::path::Path;
 use msspeculator_core::{BuiltinModel, ModelSource};
 use msspeculator_inference::{
     write_library, Decoys, Digestion, LibraryFile, LibraryRequest, Modifications, PrecursorRules,
-    PredictionSettings, Source,
+    PredictionSettings, Source, WriteError,
 };
 
-fn run() -> anyhow::Result<()> {
+fn run() -> Result<(), WriteError> {
     let fixed = vec!["C[UNIMOD:4]".to_string()];
     let variable = vec!["M[UNIMOD:35]".to_string()];
     let request = LibraryRequest {
@@ -218,7 +216,7 @@ Resolving the expected side is the whole cost: it hashes the source file, which 
 and a file-backed model. A caller that already holds the settings it is about to write should
 call `check_against(&library_path, None, &settings)` and pay for neither. That is what
 `write_library`'s `before_writing` hook is for, and what the command-line interface uses: it
-receives the `LibraryProvenance` about to be written, after everything that can fail has run and
+receives the `LibraryProvenance` about to be written, after everything that can refuse the options has run and
 before the output file is created, so a rebuild compares against exactly its own settings without
 reading anything twice.
 
@@ -282,6 +280,8 @@ To keep the spectra in your own process instead, implement `LibrarySink` and cal
 `stream_library`, which takes the same `LibraryRequest`.
 
 ```rust,no_run
+use std::convert::Infallible;
+
 use msspeculator_inference::{stream_library, LibraryProvenance, LibrarySink, SpectrumRow};
 
 struct Indexer {
@@ -289,14 +289,17 @@ struct Indexer {
 }
 
 impl LibrarySink for Indexer {
-    fn header(&mut self, provenance: &LibraryProvenance) -> anyhow::Result<()> {
+    // Your own error type, for a sink that can fail.
+    type Error = Infallible;
+
+    fn header(&mut self, provenance: &LibraryProvenance) -> Result<(), Infallible> {
         // The same provenance a written library carries, so an in-memory index can
         // record what produced it without a sidecar.
         println!("model {}", provenance.settings.inputs.model);
         Ok(())
     }
 
-    fn spectrum(&mut self, row: &SpectrumRow<'_>) -> anyhow::Result<()> {
+    fn spectrum(&mut self, row: &SpectrumRow<'_>) -> Result<(), Infallible> {
         // `row` borrows from the prediction it came out of; copy anything you keep.
         // `row.proteins` is a list, not a joined string: each `FastaId` displays with the
         // `DECOY_` prefix already applied when the spectrum is a generated decoy.
@@ -305,11 +308,15 @@ impl LibrarySink for Indexer {
         Ok(())
     }
 
-    fn finish(&mut self) -> anyhow::Result<()> {
+    fn finish(&mut self) -> Result<(), Infallible> {
         Ok(())
     }
 }
 ```
+
+An error of the sink ends the build. `stream_library` returns it unchanged in `StreamError::Sink`;
+`StreamError::Library` holds everything else, from the settings to the model. The errors of these
+crates are types to match on. A message leaves out a cause that `source()` returns.
 
 The sink is moved onto the writer thread while workers predict, which is why `LibrarySink`
 requires `Send`. `provenance.output` is `None` here: there is no path, no suffix-chosen format,
@@ -360,7 +367,7 @@ use msspeculator_inference::{
     ModelSource, PeptideEntry, PredictionSettings, Source,
 };
 
-fn run(sink: impl LibrarySink + 'static) -> anyhow::Result<()> {
+fn run(sink: impl LibrarySink) -> Result<(), Box<dyn std::error::Error>> {
     let found = Peptide::parse("PEC[UNIMOD:4]TIDEK")?;
     let found_proteins = vec!["P1".to_string(), "P2".to_string()];
     let decoy = Peptide::parse("LVNELTEFAK")?;
