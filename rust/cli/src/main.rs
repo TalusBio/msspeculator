@@ -229,7 +229,8 @@ struct RunArgs {
     #[command(flatten)]
     context: ContextArgs,
     /// Output path. `.mzspeclib.txt` and `.mzspeclib` select mzSpecLib; from a FASTA, any other
-    /// suffix selects DIA-NN TSV. Add `.gz` to compress.
+    /// suffix selects DIA-NN TSV. Add `.gz` to compress. Written to `<out>.part` and renamed when
+    /// complete.
     #[arg(long)]
     out: PathBuf,
     /// Where to write the resolved-configuration sidecar. Defaults to `<out>.config.json`.

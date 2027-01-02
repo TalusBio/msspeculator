@@ -85,6 +85,12 @@ pub enum WriteError {
     },
     #[error(transparent)]
     Write(#[from] std::io::Error),
+    #[error("renaming {} to {}", part.display(), path.display())]
+    Rename {
+        part: PathBuf,
+        path: PathBuf,
+        source: std::io::Error,
+    },
     #[error("writing {}", path.display())]
     Sidecar {
         path: PathBuf,
