@@ -489,7 +489,7 @@ pub fn read_speclib_str(
         let kind = field(kind_at)?.trim().chars().next().unwrap_or('?');
         let ordinal: usize = field(ordinal_at)?.trim().parse().unwrap_or(0);
         let fragment_charge: u8 = field(fragment_charge_at)?.trim().parse().unwrap_or(0);
-        let intensity: f32 = field(intensity_at)?.trim().parse().unwrap_or(0.0);
+        let intensity: f32 = field(intensity_at)?.trim().parse().unwrap_or(f32::NAN);
         if !intensity.is_finite() {
             return Err(SpeclibError::Intensity { row, intensity });
         }
@@ -605,7 +605,7 @@ _PEPT[+79.96633]IDEK_\tPEPTIDEK\t540.1\t2\t0.40\t0.9\tP1\t0\t120.0\t0.7\tb\t3\t1
 
     #[test]
     fn a_fragment_intensity_that_is_not_finite_is_refused() {
-        for spelled in ["NaN", "nan", "inf"] {
+        for spelled in ["NaN", "nan", "inf", "NA", ""] {
             let library = SPECTRONAUT.replace("200.0\t1.0\ty", &format!("200.0\t{spelled}\ty"));
             assert!(
                 matches!(
